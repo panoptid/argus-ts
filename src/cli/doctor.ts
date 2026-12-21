@@ -370,8 +370,7 @@ async function measureMode(
       }
       if (pauseMs > 0 && i + 1 < samplesCount) {
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, pauseMs);
-          timer.unref?.();
+          setTimeout(resolve, pauseMs);
         });
       }
     }

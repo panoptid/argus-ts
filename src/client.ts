@@ -1159,7 +1159,6 @@ export class ArgusClient {
       timer = setTimeout(() => {
         resolve(false);
       }, timeoutMs);
-      timer.unref?.();
     });
 
     try {
@@ -1617,7 +1616,6 @@ export class ArgusClient {
         reqController.abort(new HardTimeoutError());
         reject(new HardTimeoutError());
       }, call.timeoutMs);
-      deadlineTimer.unref?.();
 
       if (callerSignal) {
         onCallerAbort = () => {

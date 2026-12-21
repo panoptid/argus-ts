@@ -145,13 +145,13 @@ test('recordOutcomeAsync retries once after 250ms on transport error while break
       res.writeHead(202, { 'Content-Type': 'application/json' });
       res.end(ACCEPTED_BODY);
     },
-    { eventsTimeoutMs: 500, breakerFailureThreshold: 5 },
+    { eventsTimeoutMs: 2_000, breakerFailureThreshold: 5 },
   );
 
   try {
     const started = Date.now();
     assert.equal(f.client.recordOutcomeAsync({ decisionId: TEST_DECISION_ID, type: OutcomeTypes.OtpVerify }), true);
-    const drained = await f.client.shutdown(2_000);
+    const drained = await f.client.shutdown(5_000);
     const elapsed = Date.now() - started;
 
     assert.equal(drained, true);

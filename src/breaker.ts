@@ -259,7 +259,6 @@ export class SharedBreakerStore {
           this.#abandoned += 1;
         }
       }, BREAKER_STORE_TIMEOUT_MS);
-      opTimer.unref?.();
 
       let rawPromise: Promise<T>;
       try {
@@ -295,7 +294,6 @@ export class SharedBreakerStore {
       waitTimer = setTimeout(() => {
         resolve({ ok: false, error: new StoreTimeoutError() });
       }, effectiveWaitMs);
-      waitTimer.unref?.();
 
       if (callerSignal) {
         onCallerAbort = () => {
