@@ -1,0 +1,99 @@
+{
+  "name": "@panoptid/argus",
+  "version": "1.0.0",
+  "description": "Official zero-dependency TypeScript / Node.js & Bun SDK for PanoptID Argus antifraud API",
+  "license": "MIT",
+  "author": "PanoptID",
+  "homepage": "https://github.com/panoptid/argus-ts#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/panoptid/argus-ts.git"
+  },
+  "bugs": {
+    "url": "https://github.com/panoptid/argus-ts/issues"
+  },
+  "keywords": [
+    "panoptid",
+    "argus",
+    "antifraud",
+    "fraud-prevention",
+    "sms-pumping",
+    "otp",
+    "login",
+    "ip-intelligence",
+    "circuit-breaker",
+    "typescript"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./adapters/express": {
+      "import": {
+        "types": "./dist/esm/adapters/express.d.ts",
+        "default": "./dist/esm/adapters/express.js"
+      },
+      "require": {
+        "types": "./dist/cjs/adapters/express.d.ts",
+        "default": "./dist/cjs/adapters/express.js"
+      }
+    },
+    "./adapters/fastify": {
+      "import": {
+        "types": "./dist/esm/adapters/fastify.d.ts",
+        "default": "./dist/esm/adapters/fastify.js"
+      },
+      "require": {
+        "types": "./dist/cjs/adapters/fastify.d.ts",
+        "default": "./dist/cjs/adapters/fastify.js"
+      }
+    },
+    "./adapters/nestjs": {
+      "import": {
+        "types": "./dist/esm/adapters/nestjs.d.ts",
+        "default": "./dist/esm/adapters/nestjs.js"
+      },
+      "require": {
+        "types": "./dist/cjs/adapters/nestjs.d.ts",
+        "default": "./dist/cjs/adapters/nestjs.js"
+      }
+    }
+  },
+  "bin": {
+    "argus-doctor": "./dist/esm/cli/argus-doctor.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "packageManager": "pnpm@12.23.0",
+  "scripts": {
+    "clean": "node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('dist', { recursive: true, force: true }); fs.rmSync('.test-dist', { recursive: true, force: true });\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('dist', { recursive: true, force: true });\" && tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && node --input-type=module -e \"import fs from 'node:fs'; fs.writeFileSync('dist/esm/package.json', JSON.stringify({ type: 'module' }, null, 2) + '\\n'); fs.writeFileSync('dist/cjs/package.json', JSON.stringify({ type: 'commonjs' }, null, 2) + '\\n'); fs.chmodSync('dist/esm/cli/argus-doctor.js', 0o755);\"",
+    "test": "node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('.test-dist', { recursive: true, force: true });\" && tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js",
+    "prepublishOnly": "pnpm run typecheck && pnpm run build && pnpm test"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "typescript": "^5.9.3"
+  }
+}

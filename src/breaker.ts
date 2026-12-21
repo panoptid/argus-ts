@@ -1,0 +1,536 @@
+import { createHash } from 'node:crypto';
+import { MAX_BREAKER_OPEN_DURATION_MS, type ResolvedConfig } from './config.js';
+import type { SafeLogger } from './redact.js';
+import type { Clock } from './types.js';
+
+export type BreakerRoute = 'evaluate' | 'events' | 'netintel';
+
+export const ROUTE_EVALUATE = 'evaluate' as const;
+export const ROUTE_EVENTS = 'events' as const;
+export const ROUTE_NETINTEL = 'netintel' as const;
+
+export const BREAKER_FAILURE_WINDOW_MS = 60_000;
+export const BREAKER_STORE_TIMEOUT_MS = 50;
+export const BREAKER_STORE_COOLDOWN_MS = 5_000;
+export const MAX_ABANDONED_STORE_OPS = 8;
+
+/**
+ * Circuit breaker state kept for one route key.
+ */
+export interface BreakerState {
+  /** Consecutive failures within the failure window. */
+  readonly failures: number;
+  /** Epoch milliseconds when the current/last open period ends (0 when never opened). */
+  readonly openUntilMs: number;
+}
+
+/**
+ * Shared async breaker store interface (Redis / Valkey compatible).
+ *
+ * Implementations should honour `signal`, which aborts after at most 50ms.
+ * Even if an implementation ignores `signal` and hangs, the SDK abandons the
+ * call at the deadline, cools down the store for 5 seconds, and continues using
+ * the in-process memory breaker so evaluations are never stalled.
+ */
+export interface BreakerStore {
+  load(key: string, signal?: AbortSignal): Promise<BreakerState>;
+  addFailure(key: string, ttlMs: number, signal?: AbortSignal): Promise<number>;
+  clearFailures(key: string, signal?: AbortSignal): Promise<void>;
+  open(key: string, state: BreakerState, ttlMs: number, signal?: AbortSignal): Promise<void>;
+}
+
+const ZERO_STATE: BreakerState = Object.freeze({ failures: 0, openUntilMs: 0 });
+
+/**
+ * Computes the 24-character hex namespace shared across all PanoptID SDKs:
+ * first 24 hex characters of `SHA-256(baseUrl + "\n" + apiKey)`.
+ */
+export function breakerNamespace(baseUrl: string, apiKey: string): string {
+  return createHash('sha256').update(`${baseUrl}\n${apiKey}`, 'utf8').digest('hex').slice(0, 24);
+}
+
+/**
+ * Full route-scoped breaker key: `argus:breaker:<24-hex>:<route>`.
+ */
+export function breakerKey(baseUrl: string, apiKey: string, route: BreakerRoute): string {
+  return `argus:breaker:${breakerNamespace(baseUrl, apiKey)}:${route}`;
+}
+
+function clampOpenUntil(openUntilMs: number, nowMs: number): number {
+  if (!Number.isFinite(openUntilMs) || openUntilMs <= 0) {
+    return 0;
+  }
+  return Math.min(openUntilMs, nowMs + MAX_BREAKER_OPEN_DURATION_MS);
+}
+
+interface MemoryEntry {
+  failures: number;
+  openUntilMs: number;
+  expiresAtMs: number;
+}
+
+/**
+ * In-process memory breaker store, always active as the local floor even when
+ * a shared `BreakerStore` is configured.
+ */
+export class MemoryBreakerStore implements BreakerStore {
+  readonly #clock: Clock;
+  readonly #entries = new Map<string, MemoryEntry>();
+
+  constructor(clock: Clock) {
+    this.#clock = clock;
+  }
+
+  #readEntry(key: string, nowMs: number): MemoryEntry {
+    const existing = this.#entries.get(key);
+    if (!existing || nowMs >= existing.expiresAtMs) {
+      return { failures: 0, openUntilMs: 0, expiresAtMs: 0 };
+    }
+    return {
+      failures: existing.failures,
+      openUntilMs: clampOpenUntil(existing.openUntilMs, nowMs),
+      expiresAtMs: existing.expiresAtMs,
+    };
+  }
+
+  loadSync(key: string): BreakerState {
+    const nowMs = this.#clock.now();
+    const entry = this.#readEntry(key, nowMs);
+    return { failures: entry.failures, openUntilMs: entry.openUntilMs };
+  }
+
+  addFailureSync(key: string, ttlMs: number): number {
+    const nowMs = this.#clock.now();
+    const entry = this.#readEntry(key, nowMs);
+    entry.failures += 1;
+    entry.expiresAtMs = Math.max(entry.expiresAtMs, nowMs + ttlMs);
+    this.#entries.set(key, entry);
+    return entry.failures;
+  }
+
+  clearFailuresSync(key: string): void {
+    const nowMs = this.#clock.now();
+    const entry = this.#readEntry(key, nowMs);
+    if (entry.expiresAtMs === 0) {
+      return;
+    }
+    entry.failures = 0;
+    this.#entries.set(key, entry);
+  }
+
+  /**
+   * Opens the breaker and returns whether it was already open prior to this call.
+   * Never shortens an existing open period.
+   */
+  openSync(key: string, next: BreakerState, ttlMs: number): boolean {
+    const nowMs = this.#clock.now();
+    const entry = this.#readEntry(key, nowMs);
+    const wasOpen = nowMs < entry.openUntilMs;
+    const clampedNext = clampOpenUntil(next.openUntilMs, nowMs);
+    entry.failures = next.failures;
+    if (clampedNext > entry.openUntilMs) {
+      entry.openUntilMs = clampedNext;
+    }
+    entry.expiresAtMs = Math.max(entry.expiresAtMs, nowMs + ttlMs);
+    this.#entries.set(key, entry);
+    return wasOpen;
+  }
+
+  async load(key: string): Promise<BreakerState> {
+    return this.loadSync(key);
+  }
+
+  async addFailure(key: string, ttlMs: number): Promise<number> {
+    return this.addFailureSync(key, ttlMs);
+  }
+
+  async clearFailures(key: string): Promise<void> {
+    this.clearFailuresSync(key);
+  }
+
+  async open(key: string, state: BreakerState, ttlMs: number): Promise<void> {
+    this.openSync(key, state, ttlMs);
+  }
+}
+
+class StoreSkippedError extends Error {
+  constructor() {
+    super('breaker store is cooling down after a failure');
+  }
+}
+
+class StoreTimeoutError extends Error {
+  constructor() {
+    super('breaker store operation did not return in time');
+  }
+}
+
+/**
+ * Wraps a custom async `BreakerStore` with:
+ * - hard 50ms timeout race (even when the store ignores `AbortSignal`),
+ * - 5-second cooldown on error/timeout/throw, with a single probe after cooldown,
+ * - bounded abandoned operations (`MAX_ABANDONED_STORE_OPS = 8`).
+ */
+export class SharedBreakerStore {
+  readonly store: BreakerStore;
+  readonly #clock: Clock;
+  readonly #logger: SafeLogger;
+  #downUntilMs = 0;
+  #abandoned = 0;
+
+  constructor(store: BreakerStore, clock: Clock, logger: SafeLogger) {
+    this.store = store;
+    this.#clock = clock;
+    this.#logger = logger;
+  }
+
+  get abandonedCount(): number {
+    return this.#abandoned;
+  }
+
+  #usable(): boolean {
+    if (this.#abandoned >= MAX_ABANDONED_STORE_OPS) {
+      return false;
+    }
+    if (this.#downUntilMs === 0) {
+      return true;
+    }
+    const nowMs = this.#clock.now();
+    if (nowMs < this.#downUntilMs) {
+      return false;
+    }
+    // Let a single operation probe recovery; concurrent callers keep skipping until it succeeds.
+    this.#downUntilMs = nowMs + BREAKER_STORE_COOLDOWN_MS;
+    return true;
+  }
+
+  #report(err: unknown): void {
+    if (err === undefined || err === null) {
+      if (this.#downUntilMs !== 0) {
+        this.#downUntilMs = 0;
+        this.#logger.log('info', 'argus: breaker store works again, circuit breaker state is shared again');
+      }
+      return;
+    }
+    const wasHealthy = this.#downUntilMs === 0;
+    this.#downUntilMs = this.#clock.now() + BREAKER_STORE_COOLDOWN_MS;
+    const message = err instanceof Error ? err.message : String(err);
+    this.#logger.log(
+      wasHealthy ? 'warn' : 'debug',
+      'argus: breaker store failed, circuit breaker state is not shared for a while',
+      { error: this.#logger.redact(message), retry_in_ms: BREAKER_STORE_COOLDOWN_MS },
+    );
+  }
+
+  async run<T>(
+    waitMs: number,
+    operation: (signal: AbortSignal) => Promise<T>,
+    callerSignal?: AbortSignal,
+  ): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
+    if (!this.#usable()) {
+      return { ok: false, error: new StoreSkippedError() };
+    }
+    if (callerSignal?.aborted) {
+      return { ok: false, error: callerSignal.reason ?? new StoreTimeoutError() };
+    }
+
+    const opController = new AbortController();
+    let settled = false;
+    let opTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const opResultPromise = new Promise<{ ok: true; value: T } | { ok: false; error: unknown }>((resolve) => {
+      const settle = (outcome: { ok: true; value: T } | { ok: false; error: unknown }): boolean => {
+        if (settled) {
+          return false;
+        }
+        settled = true;
+        if (opTimer !== undefined) {
+          clearTimeout(opTimer);
+          opTimer = undefined;
+        }
+        this.#report(outcome.ok ? undefined : outcome.error);
+        resolve(outcome);
+        return true;
+      };
+
+      opTimer = setTimeout(() => {
+        opController.abort();
+        if (settle({ ok: false, error: new StoreTimeoutError() })) {
+          this.#abandoned += 1;
+        }
+      }, BREAKER_STORE_TIMEOUT_MS);
+      opTimer.unref?.();
+
+      let rawPromise: Promise<T>;
+      try {
+        rawPromise = Promise.resolve(operation(opController.signal));
+      } catch (syncErr) {
+        settle({ ok: false, error: syncErr });
+        return;
+      }
+
+      rawPromise.then(
+        (value) => {
+          if (!settle({ ok: true, value })) {
+            this.#abandoned = Math.max(0, this.#abandoned - 1);
+          }
+        },
+        (err) => {
+          if (!settle({ ok: false, error: err })) {
+            this.#abandoned = Math.max(0, this.#abandoned - 1);
+          }
+        },
+      );
+    });
+
+    const effectiveWaitMs = Math.max(1, Math.min(waitMs, BREAKER_STORE_TIMEOUT_MS));
+    if (effectiveWaitMs >= BREAKER_STORE_TIMEOUT_MS && !callerSignal) {
+      return opResultPromise;
+    }
+
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    let onCallerAbort: (() => void) | undefined;
+
+    const waitPromise = new Promise<{ ok: false; error: unknown }>((resolve) => {
+      waitTimer = setTimeout(() => {
+        resolve({ ok: false, error: new StoreTimeoutError() });
+      }, effectiveWaitMs);
+      waitTimer.unref?.();
+
+      if (callerSignal) {
+        onCallerAbort = () => {
+          resolve({ ok: false, error: callerSignal.reason ?? new StoreTimeoutError() });
+        };
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    });
+
+    try {
+      return await Promise.race([opResultPromise, waitPromise]);
+    } finally {
+      if (waitTimer !== undefined) {
+        clearTimeout(waitTimer);
+      }
+      if (callerSignal && onCallerAbort) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    }
+  }
+}
+
+export interface BreakerPermit {
+  readonly probe: boolean;
+  succeeded(): Promise<void>;
+  failed(): Promise<void>;
+  rejected(): Promise<boolean>;
+  open(durationMs: number, failures?: number): Promise<void>;
+  release(): void;
+}
+
+/**
+ * Fail-open circuit breaker for a single Argus route (`evaluate`, `events`, or `netintel`).
+ */
+export class RouteBreaker {
+  readonly route: BreakerRoute;
+  readonly key: string;
+  readonly #rejectionsKey: string;
+  readonly #local: MemoryBreakerStore;
+  readonly #shared: SharedBreakerStore | undefined;
+  readonly #threshold: number;
+  readonly #misconfiguredThreshold: number;
+  readonly #openDurationMs: number;
+  readonly #clock: Clock;
+  readonly #logger: SafeLogger;
+
+  #probing = false;
+  #dirty = false;
+  #announcedOpenUntilMs = 0;
+
+  constructor(
+    route: BreakerRoute,
+    cfg: ResolvedConfig,
+    local: MemoryBreakerStore,
+    shared: SharedBreakerStore | undefined,
+    clock: Clock,
+    logger: SafeLogger,
+  ) {
+    this.route = route;
+    this.key = breakerKey(cfg.baseUrl, cfg.apiKey, route);
+    this.#rejectionsKey = `${this.key}:rejected`;
+    this.#local = local;
+    this.#shared = shared;
+    this.#threshold = cfg.breakerFailureThreshold;
+    this.#misconfiguredThreshold = cfg.breakerMisconfigurationThreshold;
+    this.#openDurationMs = cfg.breakerOpenDurationMs;
+    this.#clock = clock;
+    this.#logger = logger;
+  }
+
+  get sharedStore(): SharedBreakerStore | undefined {
+    return this.#shared;
+  }
+
+  /**
+   * Reports whether the local breaker view is currently closed (without asking a shared store).
+   */
+  isClosedLocally(): boolean {
+    const nowMs = this.#clock.now();
+    const state = this.#local.loadSync(this.key);
+    return state.failures < this.#threshold && nowMs >= state.openUntilMs;
+  }
+
+  async admit(waitMs: number, callerSignal?: AbortSignal): Promise<BreakerPermit | undefined> {
+    const nowMs = this.#clock.now();
+    const localState = this.#local.loadSync(this.key);
+    let failures = localState.failures;
+    let openUntilMs = clampOpenUntil(localState.openUntilMs, nowMs);
+
+    if (this.#shared && nowMs >= openUntilMs) {
+      const loaded = await this.#shared.run(
+        waitMs,
+        (signal) => this.#shared!.store.load(this.key, signal),
+        callerSignal,
+      );
+      if (loaded.ok && loaded.value) {
+        const remote = loaded.value;
+        if (typeof remote.failures === 'number' && Number.isFinite(remote.failures)) {
+          failures = Math.max(failures, Math.max(0, Math.trunc(remote.failures)));
+        }
+        const remoteOpenUntil = clampOpenUntil(remote.openUntilMs, nowMs);
+        if (remoteOpenUntil > openUntilMs) {
+          openUntilMs = remoteOpenUntil;
+        }
+      }
+    }
+
+    if (nowMs < openUntilMs) {
+      this.#announceSkips(openUntilMs);
+      return undefined;
+    }
+
+    if (failures < this.#threshold) {
+      if (failures > 0) {
+        this.#dirty = true;
+      }
+      return this.#createPermit(false, waitMs);
+    }
+
+    if (this.#probing) {
+      return undefined;
+    }
+    this.#probing = true;
+    return this.#createPermit(true, waitMs);
+  }
+
+  #createPermit(probe: boolean, waitMs: number): BreakerPermit {
+    let released = false;
+    return {
+      probe,
+      succeeded: async () => {
+        const wasDirty = this.#dirty;
+        this.#dirty = false;
+        if (probe || wasDirty) {
+          this.#local.clearFailuresSync(this.key);
+          this.#local.clearFailuresSync(this.#rejectionsKey);
+          if (this.#shared) {
+            await this.#shared.run(waitMs, (signal) => this.#shared!.store.clearFailures(this.key, signal));
+          }
+        }
+        if (probe) {
+          this.#logger.log('info', 'argus: circuit breaker closed, the endpoint has recovered', {
+            op: this.route,
+          });
+        }
+      },
+      failed: async () => {
+        this.#dirty = true;
+        if (probe) {
+          await this.#openBoth(this.#openDurationMs, this.#threshold, waitMs);
+          return;
+        }
+        const sinceMs = this.#clock.now();
+        const localFailures = this.#local.addFailureSync(this.key, BREAKER_FAILURE_WINDOW_MS);
+        if (localFailures === this.#threshold) {
+          this.#openLocally(sinceMs, this.#openDurationMs, localFailures);
+        }
+        if (!this.#shared) {
+          return;
+        }
+        await this.#shared.run(waitMs, async (signal) => {
+          const sharedFailures = await this.#shared!.store.addFailure(this.key, BREAKER_FAILURE_WINDOW_MS, signal);
+          if (sharedFailures !== this.#threshold || signal.aborted) {
+            return;
+          }
+          this.#openLocally(sinceMs, this.#openDurationMs, sharedFailures);
+          const state: BreakerState = {
+            failures: this.#threshold,
+            openUntilMs: sinceMs + this.#openDurationMs,
+          };
+          await this.#shared!.store.open(this.key, state, this.#openDurationMs + BREAKER_FAILURE_WINDOW_MS, signal);
+        });
+      },
+      rejected: async () => {
+        this.#dirty = true;
+        const count = this.#local.addFailureSync(this.#rejectionsKey, BREAKER_FAILURE_WINDOW_MS);
+        if (!probe && count < this.#misconfiguredThreshold) {
+          return false;
+        }
+        await this.#openBoth(this.#openDurationMs, 0, waitMs);
+        return true;
+      },
+      open: async (durationMs: number, failures = 0) => {
+        await this.#openBoth(durationMs, failures, waitMs);
+      },
+      release: () => {
+        if (probe && !released) {
+          released = true;
+          this.#probing = false;
+        }
+      },
+    };
+  }
+
+  async #openBoth(durationMs: number, failures: number, waitMs: number): Promise<void> {
+    const sinceMs = this.#clock.now();
+    this.#openLocally(sinceMs, durationMs, failures);
+    if (this.#shared) {
+      const state: BreakerState = {
+        failures: this.#threshold,
+        openUntilMs: sinceMs + durationMs,
+      };
+      await this.#shared.run(waitMs, (signal) =>
+        this.#shared!.store.open(this.key, state, durationMs + BREAKER_FAILURE_WINDOW_MS, signal),
+      );
+    }
+    this.#dirty = true;
+  }
+
+  #openLocally(sinceMs: number, durationMs: number, failures: number): void {
+    const state: BreakerState = {
+      failures: this.#threshold,
+      openUntilMs: sinceMs + durationMs,
+    };
+    const wasOpen = this.#local.openSync(this.key, state, durationMs + BREAKER_FAILURE_WINDOW_MS);
+    if (wasOpen || failures === 0) {
+      return;
+    }
+    this.#logger.log('warn', 'argus: circuit breaker opened, calls fail open without reaching Argus', {
+      op: this.route,
+      consecutive_failures: failures,
+      open_for_ms: durationMs,
+    });
+  }
+
+  #announceSkips(openUntilMs: number): void {
+    const isNewPeriod = this.#announcedOpenUntilMs !== openUntilMs;
+    if (isNewPeriod) {
+      this.#announcedOpenUntilMs = openUntilMs;
+    }
+    this.#logger.log(isNewPeriod ? 'warn' : 'debug', 'argus: circuit breaker is open, failing open', {
+      op: this.route,
+      open_until: new Date(openUntilMs).toISOString(),
+    });
+  }
+}
+
+export { ZERO_STATE };
