@@ -197,6 +197,24 @@ Setting `market_country_iso` requires Argus engine `>= v3.1.0`; older engines re
 unknown fields with HTTP 422 and the client fails open (`http_422`), so upgrade the engine
 before setting it.
 
+## Additional context (`context`)
+
+For additional universal client dimensions (for example `brand`, `locale`, `flow`, or
+`platform`), pass a plain object in `context` (requires Argus engine `>= v3.2.0`):
+
+```ts
+const decision = await argus.evaluateOtpSend({
+  ip: clientIp,
+  phone: '+4915123456789',
+  channel: Channels.Sms,
+  context: { brand: 'acme', locale: 'en-us', flow: 'signup' },
+});
+```
+
+Up to 16 lowercase key/value pairs are sent under `attributes.context`. Keys and values
+are ASCII-trimmed and ASCII-lowercased locally; invalid, sensitive, or PII-like entries
+(or `Map` instances) are omitted fail-open without logging key names.
+
 ## IP intelligence & public lookup
 
 `netIntel` and `lookup` throw an `ArgusError` on error (invalid IP, disabled client, HTTP

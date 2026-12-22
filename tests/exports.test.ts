@@ -24,7 +24,7 @@ test('dual ESM and CJS builds plus argus-doctor CLI work cleanly after build', a
   const esmMod = (await import(pathToFileURL(esmRoot).href)) as Record<string, unknown>;
   assert.equal(typeof esmMod.ArgusClient, 'function');
   assert.equal(typeof esmMod.EntityHasher, 'function');
-  assert.equal(esmMod.VERSION, '1.0.0');
+  assert.equal(esmMod.VERSION, '1.1.0');
   const esmChannels = esmMod.Channels as Record<string, string>;
   assert.equal(esmChannels.Telegram, 'telegram');
   assert.equal(esmChannels.FlashCall, 'flashcall');
@@ -43,7 +43,7 @@ test('dual ESM and CJS builds plus argus-doctor CLI work cleanly after build', a
   const cjsMod = require(cjsRoot) as Record<string, unknown>;
   assert.equal(typeof cjsMod.ArgusClient, 'function');
   assert.equal(typeof cjsMod.EntityHasher, 'function');
-  assert.equal(cjsMod.VERSION, '1.0.0');
+  assert.equal(cjsMod.VERSION, '1.1.0');
   const cjsChannels = cjsMod.Channels as Record<string, string>;
   assert.equal(cjsChannels.Telegram, 'telegram');
   assert.equal(cjsChannels.FlashCall, 'flashcall');
@@ -61,7 +61,7 @@ test('dual ESM and CJS builds plus argus-doctor CLI work cleanly after build', a
   const { stdout } = await execFileAsync(process.execPath, [doctorBin, '--no-network', '--json']);
   const report = JSON.parse(stdout) as { ok: boolean; version: string };
   assert.equal(report.ok, true);
-  assert.equal(report.version, '1.0.0');
+  assert.equal(report.version, '1.1.0');
 });
 
 test('cross-module ArgusClient (ESM <-> CJS) is recognized by ArgusService via symbol brand', async () => {

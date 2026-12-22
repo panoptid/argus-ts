@@ -17,6 +17,7 @@ import {
   type ArgusConfig,
   type ResolvedConfig,
 } from './config.js';
+import { sanitizeContext } from './context.js';
 import {
   ArgusError,
   describeProblem,
@@ -714,6 +715,7 @@ export class ArgusClient {
   readonly #phoneLog = new RateLimiter();
   readonly #marketCountryLog = new RateLimiter();
   readonly #channelLog = new RateLimiter();
+  readonly #contextLog = new RateLimiter();
 
   constructor(config: ArgusConfig, options: ArgusClientOptions = {}) {
     const resolved = normalizeConfig(config);
@@ -1386,7 +1388,7 @@ export class ArgusClient {
 
   #buildEvaluatePayload(eventType: EventType, ip: string, input: EvaluateInput): Record<string, unknown> {
     const entities: Record<string, string> = {};
-    const attributes: Record<string, string> = {};
+    const attributes: Record<string, unknown> = {};
     const signals: Record<string, unknown> = {};
 
     const rawPhone = typeof input.phone === 'string' ? input.phone : '';
@@ -1460,6 +1462,25 @@ export class ArgusClient {
             'warn',
             'argus: invalid channel ignored; expected slug matching ^[a-z][a-z0-9_-]{1,31}$',
             { event_type: eventType, suppressed: rate.suppressed },
+          );
+        }
+      }
+    }
+
+    if (input.context !== undefined) {
+      const sanitized = sanitizeContext(input.context);
+      if (sanitized.clean) {
+        attributes.context = sanitized.clean;
+      }
+      if (sanitized.isMap || sanitized.dropped > 0) {
+        const rate = this.#contextLog.allow(this.#clock.now());
+        if (rate.allowed) {
+          this.#logger.log(
+            'warn',
+            sanitized.isMap
+              ? 'argus: context must be a plain object, not a Map; omitted'
+              : 'argus: invalid or sensitive context entries omitted',
+            { event_type: eventType, dropped: sanitized.dropped, suppressed: rate.suppressed },
           );
         }
       }

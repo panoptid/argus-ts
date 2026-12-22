@@ -7,8 +7,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-22
+
 ### Added
 
+- `EvaluateInput.context` (`Readonly<Record<string, string>>`) for optional universal
+  lowercase client dimensions (`attributes.context`, max 16 pairs). Uses null-prototype
+  deduplication, UTF-16 code-unit sorting, ASCII trim/lowercase, local PII/secret scrubbing
+  without logging key names, and warns when a `Map` is passed instead of a plain object.
+  Requires Argus engine `>= v3.2.0`.
 - GitHub Actions npm Trusted Publishing (OIDC + provenance) workflow (`.github/workflows/release.yml`)
   that verifies tag/`package.json`/`src/version.ts` alignment, confirms the tagged commit is on `master`,
   and publishes the pre-built tarball without long-lived npm tokens.
@@ -65,5 +72,6 @@ First public release of `@panoptid/argus`.
   timeout recommendations, `/v1/netintel/8.8.8.8` API key check, and clock skew checks
   with `--no-network` and `--json` support.
 
-[Unreleased]: https://github.com/panoptid/argus-ts/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/panoptid/argus-ts/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/panoptid/argus-ts/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/panoptid/argus-ts/releases/tag/v1.0.0

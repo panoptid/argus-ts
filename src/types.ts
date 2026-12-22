@@ -86,6 +86,13 @@ export interface EvaluateInput {
    * engine `>= v3.1.1` (older engines return HTTP `422` and fail open with `http_422`).
    */
   readonly channel?: Channel;
+  /**
+   * Optional universal lowercase key/value dimensions (`attributes.context`, max 16 pairs;
+   * for example `brand`, `locale`, `flow`, or `platform`). Keys and values are ASCII-trimmed
+   * and ASCII-lowercased locally; invalid or sensitive/PII entries are omitted without failing
+   * the evaluation or logging key names. Requires Argus engine `>= v3.2.0`.
+   */
+  readonly context?: Readonly<Record<string, string>>;
   /** TLS JA4 fingerprint computed by your edge proxy. */
   readonly ja4?: string;
   readonly attestation?: Attestation;
