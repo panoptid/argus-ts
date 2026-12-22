@@ -7,6 +7,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- GitHub Actions npm Trusted Publishing (OIDC + provenance) workflow (`.github/workflows/release.yml`)
+  that verifies tag/`package.json`/`src/version.ts` alignment, confirms the tagged commit is on `master`,
+  and publishes the pre-built tarball without long-lived npm tokens.
+- CI job (`framework-types`) and `scripts/check-framework-types.mjs` that extract the verbatim
+  Express, Fastify, and NestJS README snippets and typecheck them against real framework packages
+  under both `--strict` and `--strict --exactOptionalPropertyTypes` (`node10` and `nodenext`).
+
+### Fixed
+
+- Normalized `package.json` `repository.url` (`git+https://github.com/panoptid/argus-ts.git`) and
+  `bin.argus-doctor` path via `npm pkg fix` to silence npm 11 pack/publish warnings and align with
+  provenance verification.
+
 ## [1.0.0] - 2026-12-21
 
 First public release of `@panoptid/argus`.

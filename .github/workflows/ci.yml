@@ -84,6 +84,7 @@ jobs:
           "
 
           TARBALL="$(npm pack --pack-destination "$TMPDIR" | tail -n 1)"
+          (cd "$TMPDIR" && npm publish "./$TARBALL" --dry-run --registry=http://127.0.0.1:1 --fetch-retries=0 --access public --ignore-scripts --tag dry-run)
           mkdir -p "$TMPDIR/node_modules/@panoptid/argus"
           tar -xzf "$TMPDIR/$TARBALL" -C "$TMPDIR/node_modules/@panoptid/argus" --strip-components=1
 
@@ -136,3 +137,32 @@ jobs:
 
           ./node_modules/.bin/tsc --noEmit --strict --skipLibCheck --target ES2022 --module commonjs --moduleResolution node10 "$TMPDIR/consumer.ts"
           ./node_modules/.bin/tsc --noEmit --strict --skipLibCheck --target ES2022 --module nodenext --moduleResolution nodenext "$TMPDIR/consumer.mts" "$TMPDIR/consumer.ts"
+
+  framework-types:
+    name: Framework adapter types (Express / Fastify / NestJS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Install devDependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build dual ESM + CJS
+        run: pnpm run build
+
+      - name: Typecheck Express, Fastify, and NestJS README snippets against real framework types
+        run: node ./scripts/check-framework-types.mjs

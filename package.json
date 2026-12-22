@@ -7,7 +7,7 @@
   "homepage": "https://github.com/panoptid/argus-ts#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/panoptid/argus-ts.git"
+    "url": "git+https://github.com/panoptid/argus-ts.git"
   },
   "bugs": {
     "url": "https://github.com/panoptid/argus-ts/issues"
@@ -31,9 +31,15 @@
   "types": "./dist/esm/index.d.ts",
   "typesVersions": {
     "*": {
-      "adapters/express": ["./dist/esm/adapters/express.d.ts"],
-      "adapters/fastify": ["./dist/esm/adapters/fastify.d.ts"],
-      "adapters/nestjs": ["./dist/esm/adapters/nestjs.d.ts"]
+      "adapters/express": [
+        "./dist/esm/adapters/express.d.ts"
+      ],
+      "adapters/fastify": [
+        "./dist/esm/adapters/fastify.d.ts"
+      ],
+      "adapters/nestjs": [
+        "./dist/esm/adapters/nestjs.d.ts"
+      ]
     }
   },
   "exports": {
@@ -79,7 +85,7 @@
     }
   },
   "bin": {
-    "argus-doctor": "./dist/esm/cli/argus-doctor.js"
+    "argus-doctor": "dist/esm/cli/argus-doctor.js"
   },
   "files": [
     "dist",

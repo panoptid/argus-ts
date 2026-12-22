@@ -1,0 +1,259 @@
+name: Publish to npm
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Package version to verify and publish (e.g. 1.0.1)'
+        required: true
+        type: string
+
+# Only the publish job, which runs no code of the repository, may ask for an OIDC token.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build, test, and pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Verify version matches package.json and src/version.ts
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const raw = process.env.EVENT_NAME === "workflow_dispatch"
+              ? (process.env.INPUT_VERSION ?? "")
+              : (process.env.REF_NAME ?? "");
+            const expected = raw.trim().replace(/^v/, "");
+            const semverRe = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+            if (!semverRe.test(expected)) {
+              console.error(`Invalid release version: ${JSON.stringify(raw)}`);
+              process.exit(1);
+            }
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (pkg.version !== expected) {
+              console.error(`Expected version ${expected} does not match package.json ${pkg.version}`);
+              process.exit(1);
+            }
+            const versionTs = fs.readFileSync("src/version.ts", "utf8");
+            const m = versionTs.match(/export const VERSION = '\''([^'\'']+)'\'';/);
+            if (!m || m[1] !== expected) {
+              console.error(`Expected version ${expected} does not match src/version.ts ${m?.[1] ?? "<missing>"}`);
+              process.exit(1);
+            }
+            console.log(`Verified release version ${expected} in package.json and src/version.ts.`);
+          '
+
+      - name: Install devDependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify zero runtime dependencies
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const deps = Object.keys(pkg.dependencies ?? {});
+            if (deps.length !== 0) {
+              console.error("Unexpected runtime dependencies:", deps);
+              process.exit(1);
+            }
+          '
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Build dual ESM + CJS
+        run: pnpm run build
+
+      - name: Run test suite
+        run: pnpm test
+
+      - name: Smoke-test argus-doctor (--no-network --json)
+        run: |
+          node ./dist/esm/cli/argus-doctor.js --version
+          node ./dist/esm/cli/argus-doctor.js --no-network --json
+
+      - name: Pack tarball and verify contents
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          tarball="$(npm pack --pack-destination artifacts | tail -n 1)"
+          version="$(node --input-type=module -e 'import fs from "node:fs"; console.log(JSON.parse(fs.readFileSync("package.json", "utf8")).version);')"
+          expected="panoptid-argus-${version}.tgz"
+          if [ "$tarball" != "$expected" ] || [ ! -f "artifacts/$expected" ]; then
+            echo "Error: expected artifacts/$expected, got $tarball" >&2
+            exit 1
+          fi
+          tar -tzf "artifacts/$expected" | node --input-type=module -e '
+            import fs from "node:fs";
+            const entries = fs.readFileSync(0, "utf8").split("\n").filter(Boolean);
+            const badMaps = entries.filter((p) => p.endsWith(".map"));
+            if (badMaps.length > 0) {
+              console.error("Unexpected source map files in tarball:", badMaps);
+              process.exit(1);
+            }
+            if (!entries.includes("package/dist/esm/index.js") || !entries.includes("package/dist/cjs/index.js")) {
+              console.error("Missing expected ESM/CJS entrypoints in tarball");
+              process.exit(1);
+            }
+            console.log(`Verified ${entries.length} entries in tarball.`);
+          '
+          # Guard against npm interpreting a relative tarball path without "./" as a GitHub owner/repo shorthand.
+          npm publish "./artifacts/${expected}" --dry-run --registry=http://127.0.0.1:1 --fetch-retries=0 --access public --ignore-scripts --tag dry-run
+          ls -la artifacts/
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: artifacts/panoptid-argus-*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to npmjs.com (OIDC)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # No environment: the npmjs.com Trusted Publisher policy of @panoptid/argus
+    # leaves Environment Name empty; setting an environment here would mismatch
+    # the OIDC subject claim.
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      # Only git history and package.json metadata are read; no repository code runs in this job.
+      - name: Check out history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the released commit is on master
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "Error: $EVENT_NAME of '$REF_NAME' is at $GITHUB_SHA, which is not on master. Merge first, then tag the merged commit." >&2
+            exit 1
+          fi
+          echo "$GITHUB_SHA is on master."
+
+      - name: Set up Node.js 24 (OIDC-capable npm CLI)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Verify npm CLI supports Trusted Publishing (>= 11.5.1)
+        run: |
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            const ver = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
+            const parts = ver.split(".").map((n) => Number.parseInt(n, 10));
+            const [maj = 0, min = 0, patch = 0] = parts;
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && patch >= 1)));
+            console.log(`npm CLI version: ${ver}`);
+            if (!ok) {
+              console.error("npm CLI >= 11.5.1 is required for Trusted Publishing (OIDC).");
+              process.exit(1);
+            }
+          '
+
+      - name: Download package artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: artifacts
+
+      - name: Verify downloaded tarball matches released version
+        id: verify_pkg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          expected="$(node --input-type=module -e '
+            const raw = process.env.EVENT_NAME === "workflow_dispatch"
+              ? (process.env.INPUT_VERSION ?? "")
+              : (process.env.REF_NAME ?? "");
+            const trimmed = raw.trim().replace(/^v/, "");
+            const semverRe = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+            if (!semverRe.test(trimmed)) {
+              console.error(`Invalid release version: ${JSON.stringify(raw)}`);
+              process.exit(1);
+            }
+            console.log(trimmed);
+          ')"
+          pkg_version="$(node --input-type=module -e 'import fs from "node:fs"; console.log(JSON.parse(fs.readFileSync("package.json", "utf8")).version);')"
+          if [ -z "$expected" ] || [ "$expected" != "$pkg_version" ]; then
+            echo "Error: expected version '$expected' does not match package.json '$pkg_version'" >&2
+            exit 1
+          fi
+          expected_file="panoptid-argus-${expected}.tgz"
+          actual_files="$(ls -1 artifacts | LC_ALL=C sort)"
+          if [ "$actual_files" != "$expected_file" ]; then
+            echo "Error: downloaded artifacts do not match expected tarball '$expected_file'." >&2
+            echo "Found:" >&2
+            echo "$actual_files" >&2
+            exit 1
+          fi
+          # Strip SemVer build metadata (+...) before checking for a prerelease hyphen (-...).
+          core_and_pre="${expected%%+*}"
+          dist_tag="latest"
+          case "$core_and_pre" in
+            *-*) dist_tag="next" ;;
+          esac
+          # Leading "./" is required so npm treats the argument as a local tarball path,
+          # never as a GitHub "owner/repo" shorthand.
+          echo "tarball=./artifacts/${expected_file}" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=${dist_tag}" >> "$GITHUB_OUTPUT"
+          ls -la artifacts/
+
+      - name: Publish tarball via npm Trusted Publishing (OIDC + provenance)
+        env:
+          TARBALL: ${{ steps.verify_pkg.outputs.tarball }}
+          DIST_TAG: ${{ steps.verify_pkg.outputs.dist_tag }}
+        run: |
+          case "$TARBALL" in
+            ./artifacts/panoptid-argus-*.tgz) ;;
+            *)
+              echo "Error: TARBALL must be a local ./artifacts/panoptid-argus-*.tgz path, got '$TARBALL'" >&2
+              exit 1
+              ;;
+          esac
+          npm publish "$TARBALL" \
+            --access public \
+            --provenance \
+            --ignore-scripts \
+            --tag "$DIST_TAG"
