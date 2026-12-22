@@ -40,7 +40,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-          cache: 'pnpm'
 
       - name: Verify version matches package.json and src/version.ts
         env:
@@ -53,7 +52,7 @@ jobs:
             const raw = process.env.EVENT_NAME === "workflow_dispatch"
               ? (process.env.INPUT_VERSION ?? "")
               : (process.env.REF_NAME ?? "");
-            const expected = raw.replace(/^v/, "").trim();
+            const expected = raw.trim().replace(/^v/, "");
             const semverRe = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
             if (!semverRe.test(expected)) {
               console.error(`Invalid release version: ${JSON.stringify(raw)}`);
@@ -127,6 +126,8 @@ jobs:
             }
             console.log(`Verified ${entries.length} entries in tarball.`);
           '
+          # Guard against npm interpreting a relative tarball path without "./" as a GitHub owner/repo shorthand.
+          npm publish "./artifacts/${expected}" --dry-run --registry=http://127.0.0.1:1 --fetch-retries=0 --access public --ignore-scripts
           ls -la artifacts/
 
       - name: Upload package artifact
@@ -202,11 +203,18 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            expected="${INPUT_VERSION#v}"
-          else
-            expected="${REF_NAME#v}"
-          fi
+          expected="$(node --input-type=module -e '
+            const raw = process.env.EVENT_NAME === "workflow_dispatch"
+              ? (process.env.INPUT_VERSION ?? "")
+              : (process.env.REF_NAME ?? "");
+            const trimmed = raw.trim().replace(/^v/, "");
+            const semverRe = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+            if (!semverRe.test(trimmed)) {
+              console.error(`Invalid release version: ${JSON.stringify(raw)}`);
+              process.exit(1);
+            }
+            console.log(trimmed);
+          ')"
           pkg_version="$(node --input-type=module -e 'import fs from "node:fs"; console.log(JSON.parse(fs.readFileSync("package.json", "utf8")).version);')"
           if [ -z "$expected" ] || [ "$expected" != "$pkg_version" ]; then
             echo "Error: expected version '$expected' does not match package.json '$pkg_version'" >&2
@@ -220,11 +228,15 @@ jobs:
             echo "$actual_files" >&2
             exit 1
           fi
+          # Strip SemVer build metadata (+...) before checking for a prerelease hyphen (-...).
+          core_and_pre="${expected%%+*}"
           dist_tag="latest"
-          case "$expected" in
+          case "$core_and_pre" in
             *-*) dist_tag="next" ;;
           esac
-          echo "tarball=artifacts/${expected_file}" >> "$GITHUB_OUTPUT"
+          # Leading "./" is required so npm treats the argument as a local tarball path,
+          # never as a GitHub "owner/repo" shorthand.
+          echo "tarball=./artifacts/${expected_file}" >> "$GITHUB_OUTPUT"
           echo "dist_tag=${dist_tag}" >> "$GITHUB_OUTPUT"
           ls -la artifacts/
 
@@ -233,6 +245,13 @@ jobs:
           TARBALL: ${{ steps.verify_pkg.outputs.tarball }}
           DIST_TAG: ${{ steps.verify_pkg.outputs.dist_tag }}
         run: |
+          case "$TARBALL" in
+            ./artifacts/panoptid-argus-*.tgz) ;;
+            *)
+              echo "Error: TARBALL must be a local ./artifacts/panoptid-argus-*.tgz path, got '$TARBALL'" >&2
+              exit 1
+              ;;
+          esac
           npm publish "$TARBALL" \
             --access public \
             --provenance \

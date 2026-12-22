@@ -84,6 +84,7 @@ jobs:
           "
 
           TARBALL="$(npm pack --pack-destination "$TMPDIR" | tail -n 1)"
+          (cd "$TMPDIR" && npm publish "./$TARBALL" --dry-run --registry=http://127.0.0.1:1 --fetch-retries=0 --access public --ignore-scripts)
           mkdir -p "$TMPDIR/node_modules/@panoptid/argus"
           tar -xzf "$TMPDIR/$TARBALL" -C "$TMPDIR/node_modules/@panoptid/argus" --strip-components=1
 

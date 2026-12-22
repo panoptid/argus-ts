@@ -30,17 +30,20 @@ if (!fs.existsSync(TSC_BIN)) {
 }
 
 /**
- * Extracts the first ```ts code fence immediately following a markdown heading.
+ * Extracts the first ```ts code fence strictly within the markdown section
+ * headed by headingPrefix (bounded by the next ## or ### heading).
  */
 function extractReadmeSnippet(markdown, headingPrefix) {
   const headingIdx = markdown.indexOf(headingPrefix);
   if (headingIdx === -1) {
     throw new Error(`Could not find heading ${JSON.stringify(headingPrefix)} in README.md`);
   }
-  const rest = markdown.slice(headingIdx);
-  const fenceMatch = /```ts\r?\n([\s\S]*?)```/.exec(rest);
+  const afterHeading = markdown.slice(headingIdx + headingPrefix.length);
+  const nextHeading = /\r?\n#{1,3}\s+/.exec(afterHeading);
+  const section = nextHeading ? afterHeading.slice(0, nextHeading.index) : afterHeading;
+  const fenceMatch = /```ts\r?\n([\s\S]*?)```/.exec(section);
   if (!fenceMatch) {
-    throw new Error(`Could not find \`\`\`ts code block after ${JSON.stringify(headingPrefix)}`);
+    throw new Error(`Could not find \`\`\`ts code block inside section ${JSON.stringify(headingPrefix)}`);
   }
   return fenceMatch[1];
 }
