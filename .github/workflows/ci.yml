@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Node.js ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['20', '22', '24', '26']
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js ${{ matrix.node }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'pnpm'
+
+      - name: Install devDependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify zero runtime dependencies
+        run: |
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const deps = Object.keys(pkg.dependencies ?? {});
+            if (deps.length !== 0) {
+              console.error('Unexpected runtime dependencies:', deps);
+              process.exit(1);
+            }
+          "
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Build dual ESM + CJS
+        run: pnpm run build
+
+      - name: Run test suite
+        run: pnpm test
+
+      - name: Smoke-test argus-doctor (--no-network --json)
+        run: |
+          node ./dist/esm/cli/argus-doctor.js --version
+          node ./dist/esm/cli/argus-doctor.js --no-network --json
+
+      - name: Verify packed tarball and consumer typecheck (node10 & nodenext)
+        run: |
+          set -euo pipefail
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+
+          npm pack --dry-run --json | node --input-type=module -e "
+            import fs from 'node:fs';
+            const info = JSON.parse(fs.readFileSync(0, 'utf8'));
+            const paths = info[0].files.map((f) => f.path);
+            const badMaps = paths.filter((p) => p.endsWith('.map'));
+            if (badMaps.length > 0) {
+              console.error('Unexpected source map files in tarball:', badMaps);
+              process.exit(1);
+            }
+          "
+
+          TARBALL="$(npm pack --pack-destination "$TMPDIR" | tail -n 1)"
+          mkdir -p "$TMPDIR/node_modules/@panoptid/argus"
+          tar -xzf "$TMPDIR/$TARBALL" -C "$TMPDIR/node_modules/@panoptid/argus" --strip-components=1
+
+          cat > "$TMPDIR/consumer.ts" <<'EOF'
+          import { ArgusClient, Channels, EventTypes, isArgusClient, type Decision } from '@panoptid/argus';
+          import {
+            createArgusMiddleware,
+            extractExpressClientIp,
+            recordOutcomeOnFinish,
+          } from '@panoptid/argus/adapters/express';
+          import {
+            createArgusPreHandler,
+            extractFastifyClientIp,
+            registerArgusShutdownHook,
+          } from '@panoptid/argus/adapters/fastify';
+          import {
+            ARGUS_CLIENT_TOKEN,
+            ArgusService,
+            createArgusAsyncProvider,
+            createArgusProvider,
+          } from '@panoptid/argus/adapters/nestjs';
+
+          const client = new ArgusClient({ disabled: true });
+          const branded: boolean = isArgusClient(client);
+          const mw = createArgusMiddleware(client, {
+            eventType: EventTypes.OtpSend,
+            extractInput: (req) => ({
+              ip: extractExpressClientIp(req),
+              phone: (req.body as { phone?: string } | undefined)?.phone,
+              channel: Channels.Sms,
+            }),
+          });
+          const pre = createArgusPreHandler(client, {
+            extractInput: (req) => ({
+              ip: extractFastifyClientIp(req),
+              phone: (req.body as { phone?: string } | undefined)?.phone,
+              channel: Channels.Sms,
+            }),
+          });
+          const svc = new ArgusService(client);
+          const prov = createArgusProvider({ disabled: true }, undefined, ARGUS_CLIENT_TOKEN);
+          const asyncProv = createArgusAsyncProvider(
+            (cfg: { disabled: boolean }) => ({ config: cfg }),
+            ['CFG'],
+          );
+          type _D = Decision;
+          void [branded, mw, pre, svc, prov, asyncProv, recordOutcomeOnFinish, registerArgusShutdownHook];
+          EOF
+          cp "$TMPDIR/consumer.ts" "$TMPDIR/consumer.mts"
+
+          ./node_modules/.bin/tsc --noEmit --strict --skipLibCheck --target ES2022 --module commonjs --moduleResolution node10 "$TMPDIR/consumer.ts"
+          ./node_modules/.bin/tsc --noEmit --strict --skipLibCheck --target ES2022 --module nodenext --moduleResolution nodenext "$TMPDIR/consumer.mts" "$TMPDIR/consumer.ts"

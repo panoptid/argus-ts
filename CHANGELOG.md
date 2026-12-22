@@ -1,0 +1,54 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
+this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-21
+
+First public release of `@panoptid/argus`.
+
+### Added
+
+- Zero-dependency `ArgusClient` for Node.js 20+ and Bun with dual ESM + CommonJS exports
+  and full TypeScript declarations covering `POST /v1/evaluate`, `POST /v1/events`,
+  `GET /v1/netintel/{ip}`, and `GET /lookup/{ip}`.
+- Strictly opt-in `EvaluateInput.marketCountryIso` (ASCII `^[A-Z]{2}$`, never derived
+  from `defaultCountryIso` or phone; rate-limited warning and omitted on invalid format;
+  requires Argus engine `>= v3.1.0`).
+- Open OTP delivery channel contract: 13 well-known `Channels` constants (`KnownChannel`:
+  `sms`, `whatsapp`, `telegram`, `viber`, `voice`, `flashcall`, `push`, `rcs`, `email`,
+  `line`, `zalo`, `wechat`, `kakaotalk`) plus any custom channel slug matching
+  `^[a-z][a-z0-9_-]{1,31}$` (normalized and fail-open omitted when invalid; non-legacy
+  channels require Argus engine `>= v3.1.1`, otherwise older engines return HTTP `422`
+  and fail open with `http_422`).
+- Fail-open evaluation contract with hard deadline `Promise.race` + `AbortController`
+  enforcement, `redirect: 'error'` refusal, 1 MiB response size cap, and stable
+  `failOpenReason` metric labels.
+- Local HMAC-SHA256 `EntityHasher` with cross-SDK trimming (` \t\n\r\0\v`), ASCII-only
+  account lowercasing, strict E.164 phone validation, and verified golden vectors.
+- Complete dependency-free phone normalization (`DefaultPhoneNormalizer` + `DialCodeMap`)
+  with all 310 prefix mappings, 65 country trunk rules, 29 fixed-length national rules,
+  9 non-ASCII digit scripts, never-guess-foreign semantics, and 4-trailing-digit hiding
+  in `safePhonePrefix`.
+- Route-isolated circuit breakers (`evaluate`, `events`, `netintel`) namespaced by
+  `SHA-256(baseUrl + "\n" + apiKey)[:24]`, async `BreakerStore` with 50 ms timeout race
+  and 5 s store-down cooldown, `breakerMisconfigurationThreshold`, capped `429 Retry-After`,
+  1-hour store-read open cap, and breaker independence for `lookup()`.
+- Bounded `recordOutcomeAsync` queue (default 256) with single 250 ms transport retry
+  while the `events` breaker is closed, serialized rate-limited drop logging, and
+  graceful `shutdown(timeoutMs)`.
+- Zero-PII redacting logger (`apiKey`, `hmacSecret`, `Bearer` tokens, `arg_*` tokens,
+  and 8+ digit runs; never logs HTTP response bodies).
+- Zero-dependency subpath adapters for Express (`@panoptid/argus/adapters/express`),
+  Fastify (`@panoptid/argus/adapters/fastify`), and NestJS (`@panoptid/argus/adapters/nestjs`
+  with `onModuleDestroy()` draining `client.shutdown()`).
+- `argus-doctor` CLI for runtime, HMAC golden vector, config, cold/keep-alive latency,
+  timeout recommendations, `/v1/netintel/8.8.8.8` API key check, and clock skew checks
+  with `--no-network` and `--json` support.
+
+[Unreleased]: https://github.com/panoptid/argus-ts/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/panoptid/argus-ts/releases/tag/v1.0.0
