@@ -9,6 +9,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `EvaluateInput.context` (`Readonly<Record<string, string>>`) for optional universal
+  lowercase client dimensions (`attributes.context`, max 16 pairs). Uses null-prototype
+  deduplication, UTF-16 code-unit sorting, ASCII trim/lowercase, local PII/secret scrubbing
+  without logging key names, and warns when a `Map` is passed instead of a plain object.
+  Requires Argus engine `>= v3.2.0`.
+
+### Added
+
 - GitHub Actions npm Trusted Publishing (OIDC + provenance) workflow (`.github/workflows/release.yml`)
   that verifies tag/`package.json`/`src/version.ts` alignment, confirms the tagged commit is on `master`,
   and publishes the pre-built tarball without long-lived npm tokens.
