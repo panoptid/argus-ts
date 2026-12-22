@@ -127,7 +127,7 @@ jobs:
             console.log(`Verified ${entries.length} entries in tarball.`);
           '
           # Guard against npm interpreting a relative tarball path without "./" as a GitHub owner/repo shorthand.
-          npm publish "./artifacts/${expected}" --dry-run --registry=http://127.0.0.1:1 --fetch-retries=0 --access public --ignore-scripts
+          npm publish "./artifacts/${expected}" --dry-run --registry=http://127.0.0.1:1 --fetch-retries=0 --access public --ignore-scripts --tag dry-run
           ls -la artifacts/
 
       - name: Upload package artifact
