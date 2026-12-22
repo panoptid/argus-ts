@@ -36,7 +36,7 @@ First public release of `@panoptid/argus`.
   while the `events` breaker is closed, serialized rate-limited drop logging, and
   graceful `shutdown(timeoutMs)`.
 - Zero-PII redacting logger (`apiKey`, `hmacSecret`, `Bearer` tokens, `arg_*` tokens,
-  and 9–15 digit runs; never logs HTTP response bodies).
+  and 8+ digit runs; never logs HTTP response bodies).
 - Zero-dependency subpath adapters for Express (`@panoptid/argus/adapters/express`),
   Fastify (`@panoptid/argus/adapters/fastify`), and NestJS (`@panoptid/argus/adapters/nestjs`
   with `onModuleDestroy()` draining `client.shutdown()`).

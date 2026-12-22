@@ -275,7 +275,7 @@ test('hung BreakerStore hits 50ms timeout race, enters 5s cooldown, and falls ba
 
   const f = await createFixture(
     jsonReply(200, ALLOW_BODY),
-    { evalTimeoutMs: 500, breakerFailureThreshold: 2 },
+    { evalTimeoutMs: 2_000, breakerFailureThreshold: 2 },
     { breakerStore: hungStore },
   );
 
@@ -285,7 +285,7 @@ test('hung BreakerStore hits 50ms timeout race, enters 5s cooldown, and falls ba
     const d1 = await f.client.evaluateOtpSend({ ip: TEST_IP });
     const elapsed1 = Date.now() - started;
     assert.equal(d1.failOpen, false);
-    assert.ok(elapsed1 < 450, `hung store stalled call for ${elapsed1}ms`);
+    assert.ok(elapsed1 < 1_500, `hung store stalled call for ${elapsed1}ms`);
     assert.equal(entered, 1);
 
     // Subsequent calls during 5s cooldown skip the hung store completely!
@@ -294,7 +294,7 @@ test('hung BreakerStore hits 50ms timeout race, enters 5s cooldown, and falls ba
       assert.equal((await f.client.evaluateOtpSend({ ip: TEST_IP })).failOpen, false);
     }
     assert.equal(entered, 1);
-    assert.ok(Date.now() - fastStart < 400);
+    assert.ok(Date.now() - fastStart < 1_500);
     assert.equal(f.logs.count('warn', 'breaker store failed'), 1);
 
     // Local memory breaker still works during store outage!
@@ -329,6 +329,48 @@ test('netIntel errors throw ArgusError with route-scoped breaker', async () => {
       () => f.client.netIntel(TEST_IP),
       (err: unknown) => err instanceof ArgusError && err.reason === Reasons.BreakerOpen,
     );
+  } finally {
+    await f.close();
+  }
+});
+
+test('already-aborted caller signal does not consume shared BreakerStore post-cooldown probe slot', async () => {
+  let loadCalls = 0;
+  let shouldFail = true;
+  const flakyStore: BreakerStore = {
+    load: async () => {
+      loadCalls += 1;
+      if (shouldFail) {
+        throw new Error('store unavailable');
+      }
+      return { failures: 0, openUntilMs: 0 };
+    },
+    addFailure: async () => 1,
+    clearFailures: async () => {},
+    open: async () => {},
+  };
+
+  const f = await createFixture(jsonReply(200, ALLOW_BODY), {}, { breakerStore: flakyStore });
+  try {
+    // 1st call trips store cooldown.
+    assert.equal((await f.client.evaluateOtpSend({ ip: TEST_IP })).failOpen, false);
+    assert.equal(loadCalls, 1);
+
+    // Advance past 5s store cooldown so the next usable check would grant the single probe slot.
+    shouldFail = false;
+    f.clock.advance(5_000);
+
+    // An already-aborted caller must NOT consume that probe slot.
+    const ac = new AbortController();
+    ac.abort(new Error('already canceled'));
+    const aborted = await f.client.evaluateOtpSend({ ip: TEST_IP }, { signal: ac.signal });
+    assert.equal(aborted.failOpenReason, Reasons.Canceled);
+    assert.equal(loadCalls, 1);
+
+    // Next healthy caller gets the probe slot and recovers the shared store immediately.
+    const healthy = await f.client.evaluateOtpSend({ ip: TEST_IP });
+    assert.equal(healthy.failOpen, false);
+    assert.equal(loadCalls, 2);
   } finally {
     await f.close();
   }

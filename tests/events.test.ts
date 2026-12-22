@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import test from 'node:test';
+import { promisify } from 'node:util';
 import {
   ArgusClient,
   OutcomeTypes,
@@ -13,6 +15,8 @@ import {
   TEST_API_KEY,
   TEST_DECISION_ID,
 } from './helpers.js';
+
+const execFileAsync = promisify(execFile);
 
 test('all six synchronous record* outcome helpers send exact wire payloads', async () => {
   const f = await createFixture(jsonReply(202, ACCEPTED_BODY));
@@ -213,4 +217,48 @@ test('recordOutcomeAsync does not retry when breaker opens and serializes rate-l
   } finally {
     await f.close();
   }
+});
+
+test('await client.shutdown() without timeout drains active 250ms retry pause in child process', async () => {
+  const indexUrl = new URL('../src/index.js', import.meta.url).href;
+  const script = `
+    import { ArgusClient, OutcomeTypes } from ${JSON.stringify(indexUrl)};
+    let calls = 0;
+    let markFirstFailed;
+    const firstFailed = new Promise((r) => { markFirstFailed = r; });
+    const client = new ArgusClient(
+      {
+        baseUrl: 'http://127.0.0.1:1',
+        apiKey: ${JSON.stringify(TEST_API_KEY)},
+        hmacSecret: 'argus-example-hmac-secret-change-me',
+        breakerFailureThreshold: 5,
+        eventsTimeoutMs: 2000,
+      },
+      {
+        logger: {},
+        fetch: async () => {
+          calls += 1;
+          if (calls === 1) {
+            markFirstFailed();
+            throw new Error('transient failure');
+          }
+          return new Response(${JSON.stringify(ACCEPTED_BODY)}, {
+            status: 202,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        },
+      },
+    );
+    client.recordOutcomeAsync({ decisionId: ${JSON.stringify(TEST_DECISION_ID)}, type: OutcomeTypes.OtpVerify });
+    await firstFailed;
+    await new Promise((r) => setTimeout(r, 30));
+    const drained = await client.shutdown();
+    process.stdout.write(JSON.stringify({ drained, calls, afterShutdown: true }));
+  `;
+
+  const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+    timeout: 20_000,
+  });
+  assert.notEqual(stdout.trim(), '', 'process exited early while awaiting shutdown() during retry pause');
+  assert.deepEqual(JSON.parse(stdout), { drained: true, calls: 2, afterShutdown: true });
 });

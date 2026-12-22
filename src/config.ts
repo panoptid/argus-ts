@@ -50,7 +50,11 @@ export interface ArgusConfig {
   readonly defaultCountryIso?: string;
   /** Leading E.164 digits sent in clear as `phone_prefix`, clamped to 2..7. Default: 5. */
   readonly phonePrefixDigits?: number;
-  /** Connection timeout budget in ms (clamped 20..10000, <= evalTimeoutMs). Default: 300. */
+  /**
+   * Reserved cross-SDK compatibility option (clamped 20..10000, <= evalTimeoutMs). Default: 300.
+   * Node.js / Bun `fetch` applies a single total request deadline via `evalTimeoutMs`,
+   * `eventsTimeoutMs`, and `netIntelTimeoutMs`.
+   */
   readonly connectTimeoutMs?: number;
   /** Evaluation call timeout in ms (clamped 20..10000). Default: 500. */
   readonly evalTimeoutMs?: number;

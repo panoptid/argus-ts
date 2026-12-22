@@ -1,4 +1,4 @@
-import { ArgusClient } from '../client.js';
+import { ArgusClient, isArgusClient } from '../client.js';
 import type { ArgusConfig, ResolvedConfig } from '../config.js';
 import type {
   ArgusClientOptions,
@@ -45,8 +45,9 @@ export class ArgusService implements OnModuleDestroyLike {
   readonly #shutdownTimeoutMs: number;
 
   constructor(clientOrConfig: ArgusClient | ArgusConfig, options: ArgusServiceOptions = {}) {
-    this.client =
-      clientOrConfig instanceof ArgusClient ? clientOrConfig : new ArgusClient(clientOrConfig, options);
+    this.client = isArgusClient(clientOrConfig)
+      ? clientOrConfig
+      : new ArgusClient(clientOrConfig, options);
     this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5_000;
   }
 

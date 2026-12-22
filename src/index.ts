@@ -144,4 +144,4 @@ export {
   type Shadow,
 } from './types.js';
 
-export { ArgusClient, parseRetryAfterMs } from './client.js';
+export { ArgusClient, isArgusClient, parseRetryAfterMs } from './client.js';

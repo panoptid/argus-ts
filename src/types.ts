@@ -242,7 +242,7 @@ export interface ArgusClientOptions {
   readonly fetch?: FetchLike;
   /** Structured logger sink. Secrets and phone-like values are always redacted. */
   readonly logger?: ArgusLogger;
-  /** Optional shared async breaker store (e.g. Redis / Valkey). */
+  /** Optional shared async breaker store for a shared cache (e.g. distributed KV store). */
   readonly breakerStore?: BreakerStore;
   /** Custom phone normalizer; defaults to `DefaultPhoneNormalizer`. */
   readonly phoneNormalizer?: PhoneNormalizer;

@@ -96,6 +96,8 @@ test('DefaultPhoneNormalizer matches Go/PHP parity including never-guess-foreign
     ['00 prefix', '0062 812 0000 0123', undefined, '+6281200000123'],
     ['00 prefix ignores country', '0062 812 0000 0123', 'RU', '+6281200000123'],
     ['bracketed trunk zero', '+44 (0) 7700 900123', undefined, '+447700900123'],
+    ['ASCII whitespace in trunk marker stripped', '+44 ( \t0\r\n ) 20 7946 0958', undefined, '+442079460958'],
+    ['NBSP in trunk marker preserved (ASCII whitespace only)', '+44 (\u00a00\u00a0) 20 7946 0958', undefined, '+4402079460958'],
     ['digits only are international without country', '6281200000123', undefined, '+6281200000123'],
     ['NANP', '+1 (202) 555-0100', undefined, '+12025550100'],
 

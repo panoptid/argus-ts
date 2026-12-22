@@ -43,8 +43,34 @@ test('Express adapter extracts IP, allows/blocks requests, and records outcome o
 
   try {
     assert.equal(
-      extractExpressClientIp({ headers: { 'x-real-ip': ' 203.0.113.42, 10.0.0.1 ' } }, { trustedHeader: 'x-real-ip' }),
+      extractExpressClientIp({ headers: { 'x-real-ip': ' 203.0.113.42 ' } }, { trustedHeader: 'x-real-ip' }),
       '203.0.113.42',
+    );
+    assert.equal(
+      extractExpressClientIp({ headers: { 'cf-connecting-ip': ['203.0.113.42'] } }, { trustedHeader: 'cf-connecting-ip' }),
+      '203.0.113.42',
+    );
+    // Multi-value / comma-separated headers must NOT trust spoofable left-most IP; fall back to req.ip.
+    assert.equal(
+      extractExpressClientIp(
+        { ip: '198.51.100.7', headers: { 'x-forwarded-for': '192.0.2.99, 198.51.100.7' } },
+        { trustedHeader: 'x-forwarded-for' },
+      ),
+      '198.51.100.7',
+    );
+    assert.equal(
+      extractExpressClientIp(
+        { ip: '198.51.100.7', headers: { 'x-real-ip': ['192.0.2.99', '198.51.100.7'] } },
+        { trustedHeader: 'x-real-ip' },
+      ),
+      '198.51.100.7',
+    );
+    assert.equal(
+      extractExpressClientIp(
+        { socket: { remoteAddress: '198.51.100.8' }, headers: { 'x-forwarded-for': '192.0.2.99, 198.51.100.8' } },
+        { trustedHeader: 'x-forwarded-for' },
+      ),
+      '198.51.100.8',
     );
     assert.equal(extractExpressClientIp({ ip: '::ffff:198.51.100.10', headers: {} }), '198.51.100.10');
 
@@ -125,6 +151,25 @@ test('Fastify adapter evaluates in preHandler and registers onClose shutdown hoo
     assert.equal(
       extractFastifyClientIp({ ip: '2001:DB8::1', headers: {} }),
       '2001:db8::1',
+    );
+    assert.equal(
+      extractFastifyClientIp({ headers: { 'cf-connecting-ip': ' 203.0.113.42 ' } }, { trustedHeader: 'cf-connecting-ip' }),
+      '203.0.113.42',
+    );
+    // Multi-value / comma-separated headers must NOT trust spoofable left-most IP; fall back to request.ip.
+    assert.equal(
+      extractFastifyClientIp(
+        { ip: '198.51.100.7', headers: { 'x-forwarded-for': '192.0.2.99, 198.51.100.7' } },
+        { trustedHeader: 'x-forwarded-for' },
+      ),
+      '198.51.100.7',
+    );
+    assert.equal(
+      extractFastifyClientIp(
+        { ip: '198.51.100.7', headers: { 'x-real-ip': ['192.0.2.99', '198.51.100.7'] } },
+        { trustedHeader: 'x-real-ip' },
+      ),
+      '198.51.100.7',
     );
 
     const preHandler = createArgusPreHandler(f.client, {
@@ -238,6 +283,86 @@ test('NestJS ArgusService delegates calls and calls client.shutdown() in onModul
     const disabledService = await asyncProvider.useFactory({ apiKey: '', hmacSecret: '' });
     assert.equal(disabledService.getConfig().disabled, true);
     await disabledService.onModuleDestroy();
+  } finally {
+    await f.close();
+  }
+});
+
+test('Express and Fastify adapters never turn a block decision into allow when onBlock throws', async () => {
+  const f = await createFixture(
+    jsonReply(200, JSON.stringify({ decision_id: TEST_DECISION_ID, decision: 'block' })),
+  );
+
+  try {
+    const boom = new Error('block handler exploded');
+
+    // Express: sync throw in onBlock must call next(err), NEVER next() without error.
+    const expressSyncMw = createArgusMiddleware(f.client, {
+      extractInput: (req) => ({ ip: extractExpressClientIp(req) }),
+      onBlock: () => {
+        throw boom;
+      },
+    });
+    const syncNextArg = await new Promise<unknown>((resolve) => {
+      expressSyncMw(
+        { ip: TEST_IP, headers: {} },
+        { locals: {}, status() { return this; }, json() { return this; } },
+        (err?: unknown) => resolve(err),
+      );
+    });
+    assert.equal(syncNextArg, boom);
+
+    // Express: async rejection in onBlock must also call next(err), NEVER next().
+    const expressAsyncMw = createArgusMiddleware(f.client, {
+      extractInput: (req) => ({ ip: extractExpressClientIp(req) }),
+      onBlock: async () => {
+        throw boom;
+      },
+    });
+    const asyncNextArg = await new Promise<unknown>((resolve) => {
+      expressAsyncMw(
+        { ip: TEST_IP, headers: {} },
+        { locals: {}, status() { return this; }, json() { return this; } },
+        (err?: unknown) => resolve(err),
+      );
+    });
+    assert.equal(asyncNextArg, boom);
+
+    // Express: throwing inside extractInput still fails open (calls next() with no error).
+    const expressExtractErrMw = createArgusMiddleware(f.client, {
+      extractInput: () => {
+        throw new Error('bad body');
+      },
+    });
+    const extractNextArg = await new Promise<unknown>((resolve) => {
+      expressExtractErrMw(
+        { ip: TEST_IP, headers: {} },
+        { locals: {}, status() { return this; }, json() { return this; } },
+        (err?: unknown) => resolve(err),
+      );
+    });
+    assert.equal(extractNextArg, undefined);
+
+    // Fastify: throwing/rejecting in onBlock must reject the preHandler (aborting route handler).
+    const fastifyPreHandler = createArgusPreHandler(f.client, {
+      extractInput: (req) => ({ ip: extractFastifyClientIp(req) }),
+      onBlock: () => {
+        throw boom;
+      },
+    });
+    const reply = {
+      code() { return this; },
+      send() { return this; },
+    };
+    await assert.rejects(() => fastifyPreHandler({ ip: TEST_IP, headers: {} }, reply), (err) => err === boom);
+
+    // Fastify: throwing inside extractInput still fails open (resolves without error).
+    const fastifyExtractErrPreHandler = createArgusPreHandler(f.client, {
+      extractInput: () => {
+        throw new Error('bad body');
+      },
+    });
+    await fastifyExtractErrPreHandler({ ip: TEST_IP, headers: {} }, reply);
   } finally {
     await f.close();
   }

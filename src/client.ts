@@ -83,6 +83,7 @@ import { USER_AGENT, VERSION } from './version.js';
 const MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
 const MAX_TOKEN_BYTES = 128;
 const OUTCOME_RETRY_DELAY_MS = 250;
+const ARGUS_CLIENT_BRAND = Symbol.for('PANOPTID_ARGUS_CLIENT_INSTANCE');
 
 const VALID_CHANNELS = new Set<string>(['sms', 'whatsapp', 'voice', 'email', 'web', 'mobile']);
 const VALID_ATTESTATION_STATUSES = new Set<string>(['pass', 'fail', 'none']);
@@ -704,8 +705,9 @@ export class ArgusClient {
   readonly #breakers: Record<BreakerRoute, RouteBreaker>;
 
   readonly #inFlightAsync = new Set<Promise<void>>();
+  readonly #retryTimers = new Set<ReturnType<typeof setTimeout>>();
   readonly #drainWaiters = new Set<() => void>();
-  #asyncDone = false;
+  #closing = false;
   #droppedOutcomes = 0;
 
   readonly #dropLog = new RateLimiter();
@@ -753,6 +755,14 @@ export class ArgusClient {
     this.#authorize = (headers: Record<string, string>): void => {
       headers.Authorization = authHeader;
     };
+
+    // Attach a cross-realm symbol brand so adapters recognize instances across ESM/CJS boundaries.
+    Object.defineProperty(this, ARGUS_CLIENT_BRAND, {
+      value: true,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
   }
 
   /**
@@ -1095,7 +1105,7 @@ export class ArgusClient {
         occurredAt: input.occurredAt ?? this.#clock.now(),
       };
 
-      if (this.#asyncDone) {
+      if (this.#closing) {
         this.#dropOutcome(captured, 'shut_down');
         return false;
       }
@@ -1134,7 +1144,10 @@ export class ArgusClient {
    * Returns `true` if all in-flight outcomes drained cleanly, `false` if the wait timed out.
    */
   async shutdown(timeoutMs?: number): Promise<boolean> {
-    this.#asyncDone = true;
+    this.#closing = true;
+    for (const timer of this.#retryTimers) {
+      timer.ref?.();
+    }
     if (this.#inFlightAsync.size === 0) {
       return true;
     }
@@ -1290,8 +1303,14 @@ export class ArgusClient {
       let result = await this.recordOutcome(input);
       if (result.reason === Reasons.TransportError && this.#breakers[ROUTE_EVENTS].isClosedLocally()) {
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, OUTCOME_RETRY_DELAY_MS);
-          timer.unref?.();
+          const timer = setTimeout(() => {
+            this.#retryTimers.delete(timer);
+            resolve();
+          }, OUTCOME_RETRY_DELAY_MS);
+          this.#retryTimers.add(timer);
+          if (!this.#closing) {
+            timer.unref?.();
+          }
         });
         const retried = await this.recordOutcome(input);
         if (retried.reason !== Reasons.BreakerOpen) {
@@ -1662,7 +1681,7 @@ export class ArgusClient {
       const isCallerAbort = err instanceof CallerAbortError || callerSignal?.aborted === true;
       if (isCallerAbort) {
         const abortErr = err instanceof CallerAbortError ? err : new CallerAbortError(callerSignal?.reason);
-        // Mirror Go callerGaveUp(): a caller timeout that still gave Argus >= half its budget counts as transport_error.
+        // Parity across PanoptID SDKs: a caller timeout that still gave Argus >= half its budget counts as transport_error.
         const countAsTransport = abortErr.isTimeout && elapsedMs >= call.timeoutMs / 2;
         return {
           ok: false,
@@ -1776,4 +1795,16 @@ export class ArgusClient {
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     };
   }
+}
+
+/**
+ * Type guard recognizing an `ArgusClient` instance across ESM/CJS dual-package boundaries.
+ */
+export function isArgusClient(value: unknown): value is ArgusClient {
+  return (
+    value instanceof ArgusClient ||
+    (typeof value === 'object' &&
+      value !== null &&
+      (value as Record<PropertyKey, unknown>)[ARGUS_CLIENT_BRAND] === true)
+  );
 }

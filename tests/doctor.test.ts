@@ -89,6 +89,9 @@ test('argus-doctor verifies healthy endpoint, latency, API key, org sanitization
     assert.ok(stdout.includes('AS64500 Example'));
     assert.ok(stdout.includes('[ OK ] clock'));
     assert.ok(stdout.includes('Recommended timeouts for this host:'));
+    assert.ok(stdout.includes('evalTimeoutMs:'));
+    assert.ok(stdout.includes('eventsTimeoutMs:'));
+    assert.equal(stdout.includes('connectTimeoutMs:'), false);
     assert.equal(stdout.includes(TEST_API_KEY), false);
     assert.equal(stdout.includes('\u001b'), false);
     assert.equal(stdout.includes('\u202e'), false);

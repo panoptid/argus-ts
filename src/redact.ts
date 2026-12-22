@@ -9,7 +9,7 @@ const RATE_LIMIT_INTERVAL_MS = 10_000;
 
 const BEARER_PATTERN = /\bBearer\s+[^\s"',;]+/gi;
 const ARGUS_TOKEN_PATTERN = /\barg_[A-Za-z0-9_-]{6,}/g;
-const LONG_DIGITS_PATTERN = /(?<![0-9A-Za-z-])\+?[0-9]{9,15}(?![0-9A-Za-z])/g;
+const LONG_DIGITS_PATTERN = /(?<![0-9A-Za-z-])\+?[0-9]{8,}(?![0-9A-Za-z])/g;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F]/g;
 // eslint-disable-next-line no-control-regex
@@ -52,7 +52,7 @@ function truncateClean(text: string, maxChars: number): string {
  * inaccessible to debuggers or object serializers.
  *
  * Masks configured secrets (`apiKey`, `hmacSecret`), Bearer tokens, `arg_*`
- * tokens, and 9-15 digit phone-like runs; replaces control characters; bounds length.
+ * tokens, and 8+ digit phone-like runs; replaces control characters; bounds length.
  */
 export function createRedactor(secrets: readonly string[] = [], maxLength = MAX_DETAIL_CHARS): Redactor {
   const uniqueSecrets = Array.from(

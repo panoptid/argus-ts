@@ -10,6 +10,7 @@ export interface FastifyRequestLike {
   readonly ip?: string;
   readonly headers: Readonly<Record<string, string | string[] | undefined>>;
   readonly socket?: { readonly remoteAddress?: string };
+  readonly body?: unknown;
   argusDecision?: Decision;
 }
 
@@ -35,22 +36,27 @@ export type FastifyPreHandler<
 
 export interface ExtractFastifyIpOptions {
   /**
-   * Optional trusted reverse-proxy header name (lowercase, e.g. `'cf-connecting-ip'` or `'x-real-ip'`).
-   * Only use headers written and sanitized by your own proxy.
+   * Optional single-value header overwritten by your reverse proxy (lowercase, e.g.
+   * `'cf-connecting-ip'`, `'fly-client-ip'`, or a single-value `'x-real-ip'`).
+   *
+   * Multi-value or comma-separated headers (such as `X-Forwarded-For`) are rejected so a
+   * client-spoofed left-most entry is never trusted; configure Fastify `trustProxy` and
+   * rely on `request.ip` for multi-hop `X-Forwarded-For`.
    */
   readonly trustedHeader?: string;
 }
 
 /**
  * Extracts a canonical IPv4/IPv6 client address from a Fastify request.
+ * Prefers a single-value `trustedHeader` when configured, then `request.ip`, then
+ * `request.socket.remoteAddress`.
  */
 export function extractFastifyClientIp(request: FastifyRequestLike, opts?: ExtractFastifyIpOptions): string {
   if (opts?.trustedHeader) {
     const rawHeader = request.headers[opts.trustedHeader.toLowerCase()];
-    const first = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
-    if (typeof first === 'string') {
-      const candidate = first.split(',')[0]?.trim() ?? '';
-      const canonical = parseCanonicalIp(candidate);
+    const single = Array.isArray(rawHeader) ? (rawHeader.length === 1 ? rawHeader[0] : undefined) : rawHeader;
+    if (typeof single === 'string' && !single.includes(',')) {
+      const canonical = parseCanonicalIp(single);
       if (canonical) {
         return canonical;
       }
@@ -96,24 +102,27 @@ export function createArgusPreHandler<
   const eventType = options.eventType ?? EventTypes.OtpSend;
 
   return async (request: TReq, reply: TReply): Promise<void> => {
+    let decision: Decision;
     try {
       const input = await options.extractInput(request);
-      const decision = await client.evaluate(eventType, input);
-      request.argusDecision = decision;
-
-      if (decision.isBlocked()) {
-        if (options.onBlock) {
-          await options.onBlock(request, reply, decision);
-        } else {
-          await reply.code(429).send({ error: 'Too many requests' });
-        }
-        return;
-      }
-      if (decision.isChallenged() && options.onChallenge) {
-        await options.onChallenge(request, reply, decision);
-      }
+      decision = await client.evaluate(eventType, input);
     } catch {
       // Fail open: an unexpected error in input extraction never blocks user traffic.
+      return;
+    }
+
+    request.argusDecision = decision;
+
+    if (decision.isBlocked()) {
+      if (options.onBlock) {
+        await options.onBlock(request, reply, decision);
+      } else {
+        await reply.code(429).send({ error: 'Too many requests' });
+      }
+      return;
+    }
+    if (decision.isChallenged() && options.onChallenge) {
+      await options.onChallenge(request, reply, decision);
     }
   };
 }

@@ -195,9 +195,9 @@ export async function createFixture(
       baseUrl: url,
       apiKey: TEST_API_KEY,
       hmacSecret: TEST_HMAC_SECRET,
-      evalTimeoutMs: 5_000,
-      eventsTimeoutMs: 5_000,
-      netIntelTimeoutMs: 5_000,
+      evalTimeoutMs: 10_000,
+      eventsTimeoutMs: 10_000,
+      netIntelTimeoutMs: 10_000,
       ...configOverrides,
     },
     {

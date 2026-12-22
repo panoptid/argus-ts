@@ -3,7 +3,7 @@ import { CALLING_CODES_BY_COUNTRY } from './dialCodeMap.js';
 
 const STRICT_E164_PATTERN = /^\+[1-9][0-9]{6,14}$/;
 const INTERNATIONAL_PATTERN = /^[^0-9+]*(?:\+|00)/;
-const TRUNK_MARKER_PATTERN = /\([\s\v]*0[\s\v]*\)/g;
+const TRUNK_MARKER_PATTERN = /\([ \t\n\f\r\v]*0[ \t\n\f\r\v]*\)/g;
 
 /**
  * Custom phone normalizer interface. Return strict E.164 (`+[1-9][0-9]{6,14}`)

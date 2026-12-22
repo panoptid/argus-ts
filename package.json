@@ -29,6 +29,13 @@
   "main": "./dist/cjs/index.js",
   "module": "./dist/esm/index.js",
   "types": "./dist/esm/index.d.ts",
+  "typesVersions": {
+    "*": {
+      "adapters/express": ["./dist/esm/adapters/express.d.ts"],
+      "adapters/fastify": ["./dist/esm/adapters/fastify.d.ts"],
+      "adapters/nestjs": ["./dist/esm/adapters/nestjs.d.ts"]
+    }
+  },
   "exports": {
     ".": {
       "import": {
@@ -82,6 +89,9 @@
   ],
   "engines": {
     "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "packageManager": "pnpm@12.23.0",
   "scripts": {

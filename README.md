@@ -31,8 +31,8 @@ your service                                Argus
   HMAC-SHA256 in your process. Argus receives only the hashes and a k-anonymous phone prefix
   that never exposes the last four digits.
 - **Route-isolated circuit breakers.** Evaluations, outcome reports, and IP intelligence
-  each have their own breaker, with optional shared async storage (Redis / Valkey) guarded
-  by a 50 ms timeout race and 5 s cooldown.
+  each have their own breaker, with optional shared async storage (e.g. distributed KV store)
+  guarded by a 50 ms timeout race and 5 s cooldown.
 - **Built-in adapters & CLI.** Zero-dependency typed helpers for Express, Fastify, and
   NestJS, plus `argus-doctor` to measure latencies and recommend timeouts on your host.
 
@@ -218,17 +218,27 @@ try {
 
 All adapters are zero-dependency subpath exports with structural types.
 
+> **Proxy header trust (`trustedHeader`):** `extractExpressClientIp` and
+> `extractFastifyClientIp` accept an optional `trustedHeader` **strictly for single-value
+> headers overwritten by your reverse proxy** (`cf-connecting-ip`, `fly-client-ip`, or a
+> single-value `x-real-ip`). Comma-separated or duplicated headers (such as multi-hop
+> `X-Forwarded-For`) are rejected and fall back to `req.ip` / `request.ip` so a
+> client-spoofed left-most value is never trusted. For multi-hop `X-Forwarded-For`,
+> configure Express `app.set('trust proxy', ...)` or Fastify `trustProxy` and rely on
+> `req.ip` / `request.ip`.
+
 ### Express (`@panoptid/argus/adapters/express`)
 
 ```ts
 import express from 'express';
-import { ArgusClient, Channels, EventTypes } from '@panoptid/argus';
+import { ArgusClient, Channels, EventTypes, type Decision } from '@panoptid/argus';
 import {
   createArgusMiddleware,
   extractExpressClientIp,
 } from '@panoptid/argus/adapters/express';
 
 const app = express();
+app.use(express.json());
 const argus = new ArgusClient({
   apiKey: process.env.ARGUS_API_KEY,
   hmacSecret: process.env.ARGUS_HMAC_SECRET,
@@ -240,12 +250,12 @@ app.post(
     eventType: EventTypes.OtpSend,
     extractInput: (req) => ({
       ip: extractExpressClientIp(req),
-      phone: req.body?.phone,
+      phone: (req.body as { phone?: string } | undefined)?.phone,
       channel: Channels.Sms,
     }),
   }),
   (req, res) => {
-    const decision = res.locals.argusDecision;
+    const decision = res.locals.argusDecision as Decision | undefined;
     res.json({ ok: true, decisionId: decision?.decisionId });
   },
 );
@@ -253,14 +263,23 @@ app.post(
 
 ### Fastify (`@panoptid/argus/adapters/fastify`)
 
+Augment `FastifyRequest` once in your application types so `request.argusDecision` is
+typed in route handlers:
+
 ```ts
 import Fastify from 'fastify';
-import { ArgusClient, Channels } from '@panoptid/argus';
+import { ArgusClient, Channels, type Decision } from '@panoptid/argus';
 import {
   createArgusPreHandler,
   extractFastifyClientIp,
   registerArgusShutdownHook,
 } from '@panoptid/argus/adapters/fastify';
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    argusDecision?: Decision;
+  }
+}
 
 const fastify = Fastify();
 const argus = new ArgusClient({
@@ -276,7 +295,7 @@ fastify.post(
     preHandler: createArgusPreHandler(argus, {
       extractInput: (request) => ({
         ip: extractFastifyClientIp(request),
-        phone: (request.body as { phone?: string })?.phone,
+        phone: (request.body as { phone?: string } | undefined)?.phone,
         channel: Channels.Sms,
       }),
     }),
@@ -322,7 +341,7 @@ config object from `ARGUS_*` environment variables via `configFromEnv()`.
 | `hmacKeyVersion` | `'v1'` | Secret version label (`v1`, `v2`, ...) |
 | `defaultCountryIso` | `undefined` | Country of phone numbers typed in national format |
 | `phonePrefixDigits` | `5` | Digits of `phone_prefix`, clamped `2..7` (never exposes last 4 digits) |
-| `connectTimeoutMs` | `300` | Connection budget in ms (`20..10000`, never exceeds `evalTimeoutMs`) |
+| `connectTimeoutMs` | `300` | Reserved cross-SDK compatibility option (`20..10000`, `<= evalTimeoutMs`); `fetch` enforces total deadlines via `evalTimeoutMs` / `eventsTimeoutMs` / `netIntelTimeoutMs` |
 | `evalTimeoutMs` | `500` | Whole evaluation timeout in ms (`20..10000`) |
 | `eventsTimeoutMs` | `1000` | Whole outcome report timeout in ms (`20..10000`) |
 | `netIntelTimeoutMs` | `1000` | `netIntel` / `lookup` timeout in ms (`20..10000`) |
@@ -346,12 +365,16 @@ Second-argument `ArgusClientOptions`:
 
 ## Timeouts
 
-| Round trip to Argus | `connectTimeoutMs` | `evalTimeoutMs` | `eventsTimeoutMs` |
-|---|---|---|---|
-| under 10 ms | `100` | `150` | `300` |
-| 10 to 70 ms (defaults) | `300` | `500` | `1000` |
-| 70 to 150 ms | `400` | `600` | `1200` |
-| 150 to 210 ms | `500` | `600` | `1200` |
+Node.js and Bun `fetch` enforce a single total request deadline per call (`evalTimeoutMs`,
+`eventsTimeoutMs`, and `netIntelTimeoutMs`). `connectTimeoutMs` is kept as a reserved
+cross-SDK compatibility option.
+
+| Round trip to Argus | `evalTimeoutMs` | `eventsTimeoutMs` |
+|---|---|---|
+| under 10 ms | `150` | `300` |
+| 10 to 70 ms (defaults) | `500` | `1000` |
+| 70 to 150 ms | `600` | `1200` |
+| 150 to 210 ms | `600` | `1200` |
 
 Do not guess: run [`argus-doctor`](#argus-doctor) on the production host.
 
@@ -383,7 +406,8 @@ each have their own route circuit breaker namespaced by the first 24 hex charact
 ### Sharing the breaker across processes (`BreakerStore`)
 
 Implement the async `BreakerStore` interface (`load`, `addFailure`, `clearFailures`, `open`)
-against Redis or Valkey and pass it via `new ArgusClient(config, { breakerStore })`.
+against a shared cache (e.g. distributed KV store) and pass it via
+`new ArgusClient(config, { breakerStore })`.
 Every store operation is raced against a **50 ms** hard timeout; on error or hang the SDK
 cools down the shared store for **5 seconds** and falls back to its local in-memory
 breaker so evaluations are never delayed. Open periods read from a store are capped at
@@ -412,7 +436,7 @@ Published golden vectors (secret: `argus-example-hmac-secret-change-me`, version
 
 `new EntityHasher(secret, 'v1')` exposes the exact same hasher for standalone pipelines.
 
-Logs mask configured `apiKey`, `hmacSecret`, `Bearer` tokens, `arg_*` tokens, and 9–15
+Logs mask configured `apiKey`, `hmacSecret`, `Bearer` tokens, `arg_*` tokens, and 8+
 digit phone-like runs, and never log HTTP response bodies.
 
 ## Phone numbers

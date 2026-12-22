@@ -84,7 +84,7 @@ function parseIPv6Groups(text: string): number[] | undefined {
 
 function formatCanonicalIPv6(groups: readonly number[]): string {
   // Unmap IPv4-mapped IPv6 addresses (e.g. ::ffff:198.51.100.10) to plain IPv4,
-  // matching Go netip.Addr.Unmap().
+  // matching canonical IP representation across PanoptID SDKs.
   if (
     groups[0] === 0 &&
     groups[1] === 0 &&

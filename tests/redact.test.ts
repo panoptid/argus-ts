@@ -8,7 +8,7 @@ import {
 } from '../src/index.js';
 import { createFixture, jsonReply, TEST_API_KEY, TEST_HMAC_SECRET, TEST_IP, TEST_PHONE } from './helpers.js';
 
-test('createRedactor masks apiKey, hmacSecret, Bearer tokens, arg_* tokens, and 9-15 digit runs', () => {
+test('createRedactor masks apiKey, hmacSecret, Bearer tokens, arg_* tokens, and 8+ digit runs', () => {
   const redact = createRedactor([TEST_API_KEY, TEST_HMAC_SECRET]);
 
   assert.equal(redact('connection refused'), 'connection refused');
@@ -18,7 +18,9 @@ test('createRedactor masks apiKey, hmacSecret, Bearer tokens, arg_* tokens, and 
   assert.equal(redact('token arg_live_0123456789abcdef rejected'), `token ${REDACTED} rejected`);
   assert.equal(redact(`call ${TEST_PHONE} now`), `call ${REDACTED} now`);
   assert.equal(redact('phone 6281200000123 failed'), `phone ${REDACTED} failed`);
-  assert.equal(redact('short 12345 and status 503'), 'short 12345 and status 503');
+  assert.equal(redact('eight 12345678 and +87654321'), `eight ${REDACTED} and ${REDACTED}`);
+  assert.equal(redact('long 1234567890123456 and +123456789012345678'), `long ${REDACTED} and ${REDACTED}`);
+  assert.equal(redact('short 1234567 and 12345 and status 503'), 'short 1234567 and 12345 and status 503');
   assert.equal(redact('line\r\nbreak\tkept'), 'line  break kept');
   assert.ok(redact('é'.repeat(500)).length <= 259);
 });

@@ -25,7 +25,7 @@ export interface BreakerState {
 }
 
 /**
- * Shared async breaker store interface (Redis / Valkey compatible).
+ * Shared async breaker store interface for a shared cache (e.g. distributed KV store).
  *
  * Implementations should honour `signal`, which aborts after at most 50ms.
  * Even if an implementation ignores `signal` and hangs, the SDK abandons the
@@ -227,11 +227,11 @@ export class SharedBreakerStore {
     operation: (signal: AbortSignal) => Promise<T>,
     callerSignal?: AbortSignal,
   ): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
-    if (!this.#usable()) {
-      return { ok: false, error: new StoreSkippedError() };
-    }
     if (callerSignal?.aborted) {
       return { ok: false, error: callerSignal.reason ?? new StoreTimeoutError() };
+    }
+    if (!this.#usable()) {
+      return { ok: false, error: new StoreSkippedError() };
     }
 
     const opController = new AbortController();
