@@ -124,6 +124,7 @@ export {
   type EventOutcomeResult,
   type EventType,
   type FetchLike,
+  type KnownChannel,
   type LookupCity,
   type LookupContinent,
   type LookupCountry,

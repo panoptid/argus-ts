@@ -76,8 +76,8 @@ bounded asynchronous outcome queue.
 import { ArgusClient, Channels, OutcomeTypes } from '@panoptid/argus';
 
 const argus = new ArgusClient({
-  apiKey: process.env.ARGUS_API_KEY,
-  hmacSecret: process.env.ARGUS_HMAC_SECRET,
+  apiKey: process.env.ARGUS_API_KEY ?? '',
+  hmacSecret: process.env.ARGUS_HMAC_SECRET ?? '',
   defaultCountryIso: 'ID', // optional: reads 0812... as +62812...
 });
 ```
@@ -101,6 +101,13 @@ if (decision.isChallenged()) {
 
 // Send the OTP and store decision.decisionId next to it.
 ```
+
+`channel` accepts any of the well-known OTP delivery channels in `Channels` (`Sms`,
+`WhatsApp`, `Telegram`, `Viber`, `Voice`, `FlashCall`, `Push`, `Rcs`, `Email`, `Line`,
+`Zalo`, `WeChat`, `KakaoTalk`) or any custom lowercase channel slug matching
+`^[a-z][a-z0-9_-]{1,31}$` (2–32 chars, e.g. `'vk'`, `'telegram-gateway'`,
+`'whatsapp_business'`). Surrounding whitespace is trimmed and ASCII uppercase letters are
+normalized to lowercase; invalid values are omitted fail-open with a rate-limited warning.
 
 Report what happened. The share of codes that get verified is the strongest signal against
 SMS pumping, so report **every** successful verification:
@@ -138,11 +145,12 @@ empty `decisionId` of a fail-open decision and skip it cleanly.
 ## Quick start: login
 
 ```ts
+const ja4 = req.headers['x-ja4'];
+
 const decision = await argus.evaluateLoginAttempt({
   ip: clientIp,
   accountId: login, // hashed locally, never sent
-  channel: Channels.Web,
-  ja4: req.headers['x-ja4'] as string | undefined, // optional edge TLS fingerprint
+  ...(typeof ja4 === 'string' ? { ja4 } : {}), // optional edge TLS fingerprint
 });
 
 if (decision.isBlocked()) {
@@ -240,19 +248,22 @@ import {
 const app = express();
 app.use(express.json());
 const argus = new ArgusClient({
-  apiKey: process.env.ARGUS_API_KEY,
-  hmacSecret: process.env.ARGUS_HMAC_SECRET,
+  apiKey: process.env.ARGUS_API_KEY ?? '',
+  hmacSecret: process.env.ARGUS_HMAC_SECRET ?? '',
 });
 
 app.post(
   '/otp/send',
   createArgusMiddleware(argus, {
     eventType: EventTypes.OtpSend,
-    extractInput: (req) => ({
-      ip: extractExpressClientIp(req),
-      phone: (req.body as { phone?: string } | undefined)?.phone,
-      channel: Channels.Sms,
-    }),
+    extractInput: (req) => {
+      const phone = (req.body as { phone?: string } | undefined)?.phone;
+      return {
+        ip: extractExpressClientIp(req),
+        ...(phone !== undefined ? { phone } : {}),
+        channel: Channels.Sms,
+      };
+    },
   }),
   (req, res) => {
     const decision = res.locals.argusDecision as Decision | undefined;
@@ -283,27 +294,26 @@ declare module 'fastify' {
 
 const fastify = Fastify();
 const argus = new ArgusClient({
-  apiKey: process.env.ARGUS_API_KEY,
-  hmacSecret: process.env.ARGUS_HMAC_SECRET,
+  apiKey: process.env.ARGUS_API_KEY ?? '',
+  hmacSecret: process.env.ARGUS_HMAC_SECRET ?? '',
 });
 
 registerArgusShutdownHook(fastify, argus);
 
-fastify.post(
-  '/otp/send',
-  {
-    preHandler: createArgusPreHandler(argus, {
-      extractInput: (request) => ({
-        ip: extractFastifyClientIp(request),
-        phone: (request.body as { phone?: string } | undefined)?.phone,
-        channel: Channels.Sms,
-      }),
-    }),
+const argusPreHandler = createArgusPreHandler(argus, {
+  extractInput: (request) => {
+    const phone = (request.body as { phone?: string } | undefined)?.phone;
+    return {
+      ip: extractFastifyClientIp(request),
+      ...(phone !== undefined ? { phone } : {}),
+      channel: Channels.Sms,
+    };
   },
-  async (request) => {
-    return { ok: true, decisionId: request.argusDecision?.decisionId };
-  },
-);
+});
+
+fastify.post('/otp/send', { preHandler: argusPreHandler }, async (request) => {
+  return { ok: true, decisionId: request.argusDecision?.decisionId };
+});
 ```
 
 ### NestJS (`@panoptid/argus/adapters/nestjs`)
@@ -318,8 +328,8 @@ import { ArgusService, createArgusProvider } from '@panoptid/argus/adapters/nest
 @Module({
   providers: [
     createArgusProvider({
-      apiKey: process.env.ARGUS_API_KEY,
-      hmacSecret: process.env.ARGUS_HMAC_SECRET,
+      apiKey: process.env.ARGUS_API_KEY ?? '',
+      hmacSecret: process.env.ARGUS_HMAC_SECRET ?? '',
       defaultCountryIso: 'ID',
     }),
   ],

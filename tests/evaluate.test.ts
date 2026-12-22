@@ -8,6 +8,8 @@ import {
   Channels,
   Reasons,
   USER_AGENT,
+  type Channel,
+  type KnownChannel,
 } from '../src/index.js';
 import {
   ALLOW_BODY,
@@ -201,6 +203,120 @@ test('evaluate marketCountryIso is strictly opt-in and rate-limited warns + omit
     await f.client.evaluateOtpSend({ ip: TEST_IP, marketCountryIso: 'I\u0130' });
     assert.equal(f.server.last().body.includes('market_country_iso'), false);
     assert.equal(f.logs.count('warn', '"suppressed":2'), 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test('evaluate channel supports 13 well-known OTP channels, custom slugs, normalization, legacy wire values, and fail-open invalid rejection', async () => {
+  // Compile-time type contract: KnownChannel is assignable to Channel, custom slugs are assignable to Channel.
+  const known: KnownChannel = Channels.Telegram;
+  const custom: Channel = 'telegram-gateway';
+  assert.equal(known, 'telegram');
+  assert.equal(custom, 'telegram-gateway');
+
+  // Verify the 13 well-known Channels constants and absence of removed Web/Mobile constants.
+  assert.deepEqual(Channels, {
+    Sms: 'sms',
+    WhatsApp: 'whatsapp',
+    Telegram: 'telegram',
+    Viber: 'viber',
+    Voice: 'voice',
+    FlashCall: 'flashcall',
+    Push: 'push',
+    Rcs: 'rcs',
+    Email: 'email',
+    Line: 'line',
+    Zalo: 'zalo',
+    WeChat: 'wechat',
+    KakaoTalk: 'kakaotalk',
+  });
+  assert.equal('Web' in Channels, false);
+  assert.equal('Mobile' in Channels, false);
+
+  const f = await createFixture(jsonReply(200, ALLOW_BODY));
+  try {
+    // Well-known OTP delivery channels.
+    for (const ch of [
+      Channels.Sms,
+      Channels.WhatsApp,
+      Channels.Telegram,
+      Channels.Viber,
+      Channels.Voice,
+      Channels.FlashCall,
+      Channels.Push,
+      Channels.Rcs,
+      Channels.Email,
+      Channels.Line,
+      Channels.Zalo,
+      Channels.WeChat,
+      Channels.KakaoTalk,
+    ]) {
+      await f.client.evaluateOtpSend({ ip: TEST_IP, channel: ch });
+      const body = assertStrictEvaluateBody(f.server.last().body);
+      assert.deepEqual(body.attributes, { channel: ch });
+    }
+
+    // Custom channel slugs (2-char min, hyphen, underscore, 32-char max).
+    const maxSlug = `a${'0123456789_-'.repeat(2)}abcdefg`;
+    assert.equal(maxSlug.length, 32);
+    for (const slug of ['vk', 'telegram-gateway', 'whatsapp_business', maxSlug]) {
+      await f.client.evaluateOtpSend({ ip: TEST_IP, channel: slug });
+      const body = assertStrictEvaluateBody(f.server.last().body);
+      assert.deepEqual(body.attributes, { channel: slug });
+    }
+
+    // Uppercase & whitespace normalization.
+    for (const [raw, expected] of [
+      ['Telegram', 'telegram'],
+      ['  FlashCall  ', 'flashcall'],
+      ['WhatsApp_Business', 'whatsapp_business'],
+      ['VK', 'vk'],
+    ] as const) {
+      await f.client.evaluateOtpSend({ ip: TEST_IP, channel: raw });
+      const body = assertStrictEvaluateBody(f.server.last().body);
+      assert.deepEqual(body.attributes, { channel: expected });
+    }
+
+    // Legacy wire compatibility: "web" and "mobile" remain valid open slugs when passed as strings.
+    for (const legacy of ['web', 'mobile']) {
+      await f.client.evaluateOtpSend({ ip: TEST_IP, channel: legacy });
+      const body = assertStrictEvaluateBody(f.server.last().body);
+      assert.deepEqual(body.attributes, { channel: legacy });
+    }
+
+    // Blank/whitespace channels are omitted cleanly without warning.
+    for (const blank of ['', '   ']) {
+      await f.client.evaluateOtpSend({ ip: TEST_IP, channel: blank });
+      const body = assertStrictEvaluateBody(f.server.last().body);
+      assert.equal('attributes' in body, false);
+    }
+    assert.equal(f.logs.count('warn', 'invalid channel'), 0);
+
+    // Invalid slugs are omitted fail-open with rate-limited warning and no PII leak.
+    const invalidSlugs = [
+      'a',
+      '__empty__',
+      'sms/wa',
+      'sms!',
+      '1sms',
+      'a'.repeat(33),
+      '\u212Aakaotalk',
+      TEST_PHONE,
+    ];
+    for (const bad of invalidSlugs) {
+      const d = await f.client.evaluateOtpSend({ ip: TEST_IP, channel: bad });
+      assert.equal(d.failOpen, false, `bad channel=${bad}`);
+      const body = assertStrictEvaluateBody(f.server.last().body);
+      assert.equal('attributes' in body, false, `bad channel=${bad} must be omitted`);
+    }
+    assert.equal(f.logs.count('warn', 'invalid channel'), 1);
+
+    // Next invalid channel after rate-limit window emits suppressed count.
+    f.clock.advance(10_000);
+    await f.client.evaluateOtpSend({ ip: TEST_IP, channel: 'sms!' });
+    assert.equal(f.logs.count('warn', `"suppressed":${invalidSlugs.length - 1}`), 1);
+    assertNoLeaks(f.logs.dump());
   } finally {
     await f.close();
   }

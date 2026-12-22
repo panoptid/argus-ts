@@ -85,7 +85,7 @@ const MAX_TOKEN_BYTES = 128;
 const OUTCOME_RETRY_DELAY_MS = 250;
 const ARGUS_CLIENT_BRAND = Symbol.for('PANOPTID_ARGUS_CLIENT_INSTANCE');
 
-const VALID_CHANNELS = new Set<string>(['sms', 'whatsapp', 'voice', 'email', 'web', 'mobile']);
+const CHANNEL_SLUG_PATTERN = /^[a-z][a-z0-9_-]{1,31}$/;
 const VALID_ATTESTATION_STATUSES = new Set<string>(['pass', 'fail', 'none']);
 const VALID_ATTESTATION_PROVIDERS = new Set<string>([
   'app_attest',
@@ -493,7 +493,7 @@ function sanitizeChannel(raw: string | undefined): Channel | undefined {
     return undefined;
   }
   const normalized = asciiLower(raw.trim());
-  return VALID_CHANNELS.has(normalized) ? (normalized as Channel) : undefined;
+  return CHANNEL_SLUG_PATTERN.test(normalized) ? normalized : undefined;
 }
 
 function sanitizeJa4(raw: string | undefined): string | undefined {
@@ -713,6 +713,7 @@ export class ArgusClient {
   readonly #dropLog = new RateLimiter();
   readonly #phoneLog = new RateLimiter();
   readonly #marketCountryLog = new RateLimiter();
+  readonly #channelLog = new RateLimiter();
 
   constructor(config: ArgusConfig, options: ArgusClientOptions = {}) {
     const resolved = normalizeConfig(config);
@@ -1448,9 +1449,20 @@ export class ArgusClient {
       entities.device_hash = this.#hasher.hashDevice(input.deviceId);
     }
 
-    const channel = sanitizeChannel(input.channel);
-    if (channel) {
-      attributes.channel = channel;
+    if (typeof input.channel === 'string' && input.channel.trim() !== '') {
+      const channel = sanitizeChannel(input.channel);
+      if (channel) {
+        attributes.channel = channel;
+      } else {
+        const rate = this.#channelLog.allow(this.#clock.now());
+        if (rate.allowed) {
+          this.#logger.log(
+            'warn',
+            'argus: invalid channel ignored; expected slug matching ^[a-z][a-z0-9_-]{1,31}$',
+            { event_type: eventType, suppressed: rate.suppressed },
+          );
+        }
+      }
     }
 
     const ja4 = sanitizeJa4(input.ja4);

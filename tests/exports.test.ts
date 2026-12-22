@@ -25,6 +25,12 @@ test('dual ESM and CJS builds plus argus-doctor CLI work cleanly after build', a
   assert.equal(typeof esmMod.ArgusClient, 'function');
   assert.equal(typeof esmMod.EntityHasher, 'function');
   assert.equal(esmMod.VERSION, '1.0.0');
+  const esmChannels = esmMod.Channels as Record<string, string>;
+  assert.equal(esmChannels.Telegram, 'telegram');
+  assert.equal(esmChannels.FlashCall, 'flashcall');
+  assert.equal(esmChannels.Zalo, 'zalo');
+  assert.equal('Web' in esmChannels, false);
+  assert.equal('Mobile' in esmChannels, false);
 
   for (const adapter of ['express', 'fastify', 'nestjs']) {
     const adapterPath = path.join(REPO_ROOT, 'dist', 'esm', 'adapters', `${adapter}.js`);
@@ -38,6 +44,12 @@ test('dual ESM and CJS builds plus argus-doctor CLI work cleanly after build', a
   assert.equal(typeof cjsMod.ArgusClient, 'function');
   assert.equal(typeof cjsMod.EntityHasher, 'function');
   assert.equal(cjsMod.VERSION, '1.0.0');
+  const cjsChannels = cjsMod.Channels as Record<string, string>;
+  assert.equal(cjsChannels.Telegram, 'telegram');
+  assert.equal(cjsChannels.FlashCall, 'flashcall');
+  assert.equal(cjsChannels.Zalo, 'zalo');
+  assert.equal('Web' in cjsChannels, false);
+  assert.equal('Mobile' in cjsChannels, false);
 
   for (const adapter of ['express', 'fastify', 'nestjs']) {
     const adapterPath = path.join(REPO_ROOT, 'dist', 'cjs', 'adapters', `${adapter}.js`);

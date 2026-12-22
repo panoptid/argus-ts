@@ -18,16 +18,38 @@ export const Actions = {
   Block: 'block',
 } as const satisfies Record<string, Action>;
 
-export type Channel = 'sms' | 'whatsapp' | 'voice' | 'email' | 'web' | 'mobile';
+export type KnownChannel =
+  | 'sms'
+  | 'whatsapp'
+  | 'telegram'
+  | 'viber'
+  | 'voice'
+  | 'flashcall'
+  | 'push'
+  | 'rcs'
+  | 'email'
+  | 'line'
+  | 'zalo'
+  | 'wechat'
+  | 'kakaotalk';
+
+export type Channel = KnownChannel | (string & {});
 
 export const Channels = {
   Sms: 'sms',
   WhatsApp: 'whatsapp',
+  Telegram: 'telegram',
+  Viber: 'viber',
   Voice: 'voice',
+  FlashCall: 'flashcall',
+  Push: 'push',
+  Rcs: 'rcs',
   Email: 'email',
-  Web: 'web',
-  Mobile: 'mobile',
-} as const satisfies Record<string, Channel>;
+  Line: 'line',
+  Zalo: 'zalo',
+  WeChat: 'wechat',
+  KakaoTalk: 'kakaotalk',
+} as const satisfies Record<string, KnownChannel>;
 
 export type AttestationStatus = 'pass' | 'fail' | 'none';
 export type AttestationProvider = 'app_attest' | 'play_integrity' | 'firebase_app_check' | 'custom';
@@ -55,7 +77,13 @@ export interface EvaluateInput {
   readonly accountId?: string;
   /** App installation or device identifier; hashed locally and never sent in clear. */
   readonly deviceId?: string;
-  readonly channel?: Channel | string;
+  /**
+   * OTP delivery channel: one of the well-known `Channels` (e.g. `'sms'`, `'whatsapp'`,
+   * `'telegram'`, `'viber'`, `'flashcall'`) or any custom lowercase channel slug matching
+   * `^[a-z][a-z0-9_-]{1,31}$` (2–32 chars). Surrounding whitespace is trimmed and ASCII
+   * uppercase letters are normalized to lowercase; invalid values are omitted fail-open.
+   */
+  readonly channel?: Channel;
   /** TLS JA4 fingerprint computed by your edge proxy. */
   readonly ja4?: string;
   readonly attestation?: Attestation;

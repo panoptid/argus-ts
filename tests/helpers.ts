@@ -264,7 +264,7 @@ export function assertStrictEvaluateBody(bodyText: string): Record<string, unkno
       } else if (k === 'phone_country_iso' || k === 'market_country_iso') {
         assert.match(String(v), /^[A-Z]{2}$/);
       } else if (k === 'channel') {
-        assert.match(String(v), /^(sms|whatsapp|voice|email|web|mobile)$/);
+        assert.match(String(v), /^[a-z][a-z0-9_-]{1,31}$/);
       }
     }
   }
