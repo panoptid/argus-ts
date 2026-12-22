@@ -82,6 +82,8 @@ export interface EvaluateInput {
    * `'telegram'`, `'viber'`, `'flashcall'`) or any custom lowercase channel slug matching
    * `^[a-z][a-z0-9_-]{1,31}$` (2–32 chars). Surrounding whitespace is trimmed and ASCII
    * uppercase letters are normalized to lowercase; invalid values are omitted fail-open.
+   * Non-legacy channels (other than `sms`, `whatsapp`, `voice`, `email`) require Argus
+   * engine `>= v3.1.1` (older engines return HTTP `422` and fail open with `http_422`).
    */
   readonly channel?: Channel;
   /** TLS JA4 fingerprint computed by your edge proxy. */

@@ -7,11 +7,11 @@ import { EventTypes, type Decision, type EvaluateInput, type EventType } from '.
  * Dependency-free and directly assignable from real Fastify types.
  */
 export interface FastifyRequestLike {
-  readonly ip?: string;
+  readonly ip?: string | undefined;
   readonly headers: Readonly<Record<string, string | string[] | undefined>>;
-  readonly socket?: { readonly remoteAddress?: string };
+  readonly socket?: { readonly remoteAddress?: string | undefined } | undefined;
   readonly body?: unknown;
-  argusDecision?: Decision;
+  argusDecision?: Decision | undefined;
 }
 
 /**

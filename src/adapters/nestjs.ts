@@ -123,10 +123,15 @@ export class ArgusService implements OnModuleDestroyLike {
   }
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type NestInjectionToken = string | symbol | (abstract new (...args: any[]) => any);
+
 export interface NestFactoryProvider<T> {
-  readonly provide: unknown;
-  readonly useFactory: (...args: unknown[]) => T | Promise<T>;
-  readonly inject?: readonly unknown[];
+  readonly provide: NestInjectionToken;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  readonly useFactory: (...args: any[]) => T | Promise<T>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  inject?: any[];
 }
 
 /**
@@ -135,7 +140,7 @@ export interface NestFactoryProvider<T> {
 export function createArgusProvider(
   config: ArgusConfig,
   options?: ArgusServiceOptions,
-  provide: unknown = ArgusService,
+  provide: NestInjectionToken = ArgusService,
 ): NestFactoryProvider<ArgusService> {
   return {
     provide,
@@ -148,12 +153,13 @@ export function createArgusProvider(
  */
 export function createArgusAsyncProvider<TDeps extends readonly unknown[]>(
   factory: (...deps: TDeps) => Promise<{ config: ArgusConfig; options?: ArgusServiceOptions }> | { config: ArgusConfig; options?: ArgusServiceOptions },
-  inject: readonly unknown[],
-  provide: unknown = ArgusService,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  inject: readonly any[],
+  provide: NestInjectionToken = ArgusService,
 ): NestFactoryProvider<ArgusService> {
   return {
     provide,
-    inject,
+    inject: [...inject],
     useFactory: async (...deps: unknown[]) => {
       const { config, options } = await factory(...(deps as unknown as TDeps));
       return new ArgusService(config, options);

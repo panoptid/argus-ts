@@ -108,6 +108,9 @@ if (decision.isChallenged()) {
 `^[a-z][a-z0-9_-]{1,31}$` (2–32 chars, e.g. `'vk'`, `'telegram-gateway'`,
 `'whatsapp_business'`). Surrounding whitespace is trimmed and ASCII uppercase letters are
 normalized to lowercase; invalid values are omitted fail-open with a rate-limited warning.
+Non-legacy channels (anything other than `sms`, `whatsapp`, `voice`, `email`) require
+Argus engine `>= v3.1.1`; older engine versions reject them with HTTP `422` and the SDK
+fails open (`http_422`), leaving protection off for those requests.
 
 Report what happened. The share of codes that get verified is the strongest signal against
 SMS pumping, so report **every** successful verification:

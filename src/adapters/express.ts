@@ -7,9 +7,9 @@ import { EventTypes, type Decision, type EvaluateInput, type EventType, type Out
  * Keeps the adapter completely dependency-free while remaining assignable from `express.Request`.
  */
 export interface ExpressRequestLike {
-  readonly ip?: string;
+  readonly ip?: string | undefined;
   readonly headers: Readonly<Record<string, string | string[] | undefined>>;
-  readonly socket?: { readonly remoteAddress?: string };
+  readonly socket?: { readonly remoteAddress?: string | undefined } | undefined;
   readonly body?: unknown;
 }
 

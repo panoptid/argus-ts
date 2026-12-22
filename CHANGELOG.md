@@ -22,7 +22,9 @@ First public release of `@panoptid/argus`.
 - Open OTP delivery channel contract: 13 well-known `Channels` constants (`KnownChannel`:
   `sms`, `whatsapp`, `telegram`, `viber`, `voice`, `flashcall`, `push`, `rcs`, `email`,
   `line`, `zalo`, `wechat`, `kakaotalk`) plus any custom channel slug matching
-  `^[a-z][a-z0-9_-]{1,31}$` (normalized and fail-open omitted when invalid).
+  `^[a-z][a-z0-9_-]{1,31}$` (normalized and fail-open omitted when invalid; non-legacy
+  channels require Argus engine `>= v3.1.1`, otherwise older engines return HTTP `422`
+  and fail open with `http_422`).
 - Fail-open evaluation contract with hard deadline `Promise.race` + `AbortController`
   enforcement, `redirect: 'error'` refusal, 1 MiB response size cap, and stable
   `failOpenReason` metric labels.
