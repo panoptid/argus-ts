@@ -61,3 +61,15 @@ major version bump across every PanoptID SDK and updated golden vectors.
 - Keep one topic per pull request. Conventional commit prefixes (`feat:`, `fix:`, `docs:`,
   `chore:`) are appreciated.
 - All CI checks must pass.
+
+## Releasing
+
+Set `version` in `package.json` and `VERSION` in `src/version.ts` (the release workflow
+verifies that both match the tag), date the entry in `CHANGELOG.md`, merge to `master`,
+and push the annotated tag `vX.Y.Z`. Pushing a `v*` tag triggers the **Publish to npm**
+GitHub Actions workflow (`.github/workflows/release.yml`, which can also be started via
+`workflow_dispatch`). Its `build` job typechecks, builds, tests, and packs the tarball
+without publishing permissions. Its `publish` job, the only one granted `id-token: write`,
+verifies that the tagged commit is on `master` and publishes to npmjs.com via npm Trusted
+Publishing (OIDC + provenance, no static `NPM_TOKEN`). The Trusted Publisher policy leaves
+the environment name empty, so the job must not declare one.
