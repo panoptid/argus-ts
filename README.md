@@ -42,6 +42,7 @@ your service                                Argus
 - [Quick start: OTP](#quick-start-otp)
 - [Quick start: login](#quick-start-login)
 - [Multi-country applications (`marketCountryIso`)](#multi-country-applications-marketcountryiso)
+- [Additional context (`context`)](#additional-context-context)
 - [IP intelligence & public lookup](#ip-intelligence--public-lookup)
 - [Framework adapters (Express, Fastify, NestJS)](#framework-adapters-express-fastify-nestjs)
 - [Configuration](#configuration)
@@ -139,6 +140,12 @@ In a background job or script, use the synchronous methods: `recordOtpVerify`,
 `recordOtpSendFailed`, `recordLoginSucceeded`, `recordLoginFailed`,
 `recordFraudConfirmed`, `recordFalsePositive`, or `recordOutcome`. All of them accept the
 empty `decisionId` of a fail-open decision and skip it cleanly.
+
+Set `idempotencyKey` on `EvaluateInput` if your own endpoint may be retried: for 60
+seconds Argus answers a repeated key with the same decision when the payload matches.
+Reuse a key **only** for network retries of the exact same attempt — generate a fresh key
+for every new user click, resend, or delivery-channel cascade step (reusing a key with
+different attributes returns HTTP `409 Conflict` and fails open).
 
 > **Pass the end user's IP address, without a port.** Behind a load balancer, the socket
 > peer address is the balancer's IP. Resolve the user IP from a header that your own proxy
