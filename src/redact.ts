@@ -63,7 +63,13 @@ export function createRedactor(secrets: readonly string[] = [], maxLength = MAX_
   ).sort((a, b) => b.length - a.length);
 
   return (input: string): string => {
-    let text = input;
+    // Callers pass `err.message` / `err.name`, which JavaScript does not guarantee to be strings.
+    let text: string;
+    try {
+      text = typeof input === 'string' ? input : String(input);
+    } catch {
+      return '[unserializable]';
+    }
     for (const secret of uniqueSecrets) {
       if (text.includes(secret)) {
         text = text.split(secret).join(REDACTED);

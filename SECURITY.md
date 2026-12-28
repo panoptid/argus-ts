@@ -20,6 +20,8 @@ Instead, report them privately using one of the following channels:
 2. **Email:** Send the report to [security@panoptid.online](mailto:security@panoptid.online).
    This address is reserved for vulnerability reports.
 
+This repository follows the organization-wide
+[PanoptID Security Policy](https://github.com/panoptid/.github/blob/main/SECURITY.md).
 Please do not submit security reports through the pilot request form on panoptid.online.
 
 ### What to include

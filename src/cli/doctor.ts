@@ -512,7 +512,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       checks.push({
         id: 'network',
         status: 'fail',
-        message: `No usable answer from ${normalizedBaseUrl}: ${safeErr(lastErr)}`,
+        message: `No usable answer from ${redactUrl(normalizedBaseUrl)}: ${safeErr(lastErr)}`,
       });
     } else {
       if (answered < sent) {
@@ -660,7 +660,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const ok = checks.every((check) => check.status !== 'fail');
   return {
     version: VERSION,
-    baseUrl: normalizedBaseUrl ?? redactUrl(rawBaseUrl),
+    baseUrl: redactUrl(normalizedBaseUrl ?? rawBaseUrl),
     ok,
     checks,
     ...(latencyMs !== undefined ? { latencyMs } : {}),

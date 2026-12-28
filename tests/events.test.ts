@@ -311,7 +311,7 @@ test('recordOutcomeAsync rejects blank/invalid decisionId synchronously without 
 test('recordOutcomeAsync bounds concurrent in-flight outcome HTTP fetches independently of maxAsyncOutcomes', async () => {
   let active = 0;
   let maxObservedActive = 0;
-  const totalToQueue = 24;
+  const totalToQueue = 40;
 
   const f = await createFixture(
     async (_req, res) => {
@@ -322,7 +322,7 @@ test('recordOutcomeAsync bounds concurrent in-flight outcome HTTP fetches indepe
       res.writeHead(202, { 'Content-Type': 'application/json' });
       res.end(ACCEPTED_BODY);
     },
-    { maxAsyncOutcomes: 32 },
+    { maxAsyncOutcomes: 48 },
   );
 
   try {
@@ -336,8 +336,8 @@ test('recordOutcomeAsync bounds concurrent in-flight outcome HTTP fetches indepe
     assert.equal(await f.client.shutdown(5_000), true);
     assert.equal(f.server.count, totalToQueue);
     assert.equal(f.client.droppedOutcomes, 0);
-    assert.ok(maxObservedActive <= 8, `expected <= 8 concurrent fetches, observed ${maxObservedActive}`);
-    assert.equal(maxObservedActive, 8, `expected concurrency pool to saturate at 8, observed ${maxObservedActive}`);
+    assert.ok(maxObservedActive <= 16, `expected <= 16 concurrent fetches, observed ${maxObservedActive}`);
+    assert.equal(maxObservedActive, 16, `expected concurrency pool to saturate at 16, observed ${maxObservedActive}`);
   } finally {
     await f.close();
   }
@@ -377,7 +377,10 @@ test('timed-out shutdown(timeoutMs) unrefs pending retry timers so child process
     await firstFailed;
     await new Promise((r) => setTimeout(r, 20));
     const drained = await client.shutdown(20);
-    process.stdout.write(JSON.stringify({ drained, calls }));
+    const afterShutdown = Date.now();
+    process.on('exit', () => {
+      process.stdout.write(JSON.stringify({ drained, calls, prompt: Date.now() - afterShutdown < 150 }));
+    });
   `;
 
   const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
@@ -385,7 +388,7 @@ test('timed-out shutdown(timeoutMs) unrefs pending retry timers so child process
   });
   assert.deepEqual(
     JSON.parse(stdout),
-    { drained: false, calls: 1 },
+    { drained: false, calls: 1, prompt: true },
     'timed-out shutdown(timeoutMs) must unref retry timers and exit before retry fires',
   );
 });

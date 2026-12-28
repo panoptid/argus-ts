@@ -27,6 +27,7 @@ import {
   Reasons,
   redactErrorCause,
   redactProblem,
+  redactStack,
   type ArgusErrorCode,
   type ArgusErrorInit,
   type Operation,
@@ -88,7 +89,7 @@ import { USER_AGENT, VERSION } from './version.js';
 const MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
 const MAX_TOKEN_BYTES = 128;
 const OUTCOME_RETRY_DELAY_MS = 250;
-const MAX_CONCURRENT_ASYNC_OUTCOMES = 8;
+const MAX_CONCURRENT_ASYNC_OUTCOMES = 16;
 const ARGUS_CLIENT_BRAND = Symbol.for('PANOPTID_ARGUS_CLIENT_INSTANCE');
 const ARGUS_CLIENT_LOG_SYMBOL = Symbol.for('PANOPTID_ARGUS_CLIENT_LOG');
 const ARGUS_CLIENT_REDACT_SYMBOL = Symbol.for('PANOPTID_ARGUS_CLIENT_REDACT');
@@ -573,6 +574,17 @@ export function parseRetryAfterMs(headerValue: string | null, nowMs: number, lim
   return Math.min(Math.max(durationMs, MIN_BREAKER_OPEN_DURATION_MS), limitMs);
 }
 
+function safeErrorType(err: unknown): string {
+  try {
+    if (err instanceof Error) {
+      return typeof err.name === 'string' && err.name !== '' ? err.name : 'Error';
+    }
+    return typeof err;
+  } catch {
+    return 'Error';
+  }
+}
+
 class HardTimeoutError extends Error {
   constructor() {
     super('request timed out');
@@ -584,18 +596,32 @@ class CallerAbortError extends Error {
   readonly isTimeout: boolean;
 
   constructor(reason: unknown, redact: Redactor) {
-    const isTimeout =
-      reason instanceof Error && (reason.name === 'TimeoutError' || reason.name === 'AbortTimeoutError');
-    const rawMessage = reason instanceof Error ? reason.message : 'request canceled';
+    let isTimeout = false;
+    let rawMessage: unknown = 'request canceled';
+    try {
+      if (reason instanceof Error) {
+        try {
+          const errName = reason.name;
+          isTimeout = errName === 'TimeoutError' || errName === 'AbortTimeoutError';
+        } catch {
+          isTimeout = false;
+        }
+        try {
+          rawMessage = reason.message;
+        } catch {
+          rawMessage = '[unserializable cause]';
+        }
+      }
+    } catch {
+      isTimeout = false;
+      rawMessage = '[unserializable cause]';
+    }
     const safeCause = reason !== undefined ? redactErrorCause(reason, redact) : undefined;
-    super(redact(rawMessage), safeCause !== undefined ? { cause: safeCause } : undefined);
+    super(redact(rawMessage as string), safeCause !== undefined ? { cause: safeCause } : undefined);
     this.name = 'CallerAbortError';
     this.isTimeout = isTimeout;
     if (typeof this.stack === 'string') {
-      this.stack = this.stack
-        .split(/\r?\n/)
-        .map((line) => redact(line))
-        .join('\n');
+      this.stack = redactStack(this.name, this.message, this.stack, redact);
     }
     markRedactedCause(this);
   }
@@ -609,39 +635,49 @@ class ResponseTooLargeError extends Error {
 }
 
 function abortReason(signal: AbortSignal): Error {
-  return signal.reason instanceof Error ? signal.reason : new HardTimeoutError();
+  try {
+    return signal.reason instanceof Error ? signal.reason : new HardTimeoutError();
+  } catch {
+    return new HardTimeoutError();
+  }
 }
 
-async function cancelBodySafely(response: Response): Promise<void> {
-  if (response.body && typeof response.body.cancel === 'function') {
-    try {
-      await response.body.cancel();
-    } catch {
-      // Swallow cancellation rejections (e.g., locked, closed, or errored streams).
-    }
+/**
+ * Requests cancellation without waiting for it: `cancel()` on a teed body (`response.clone()`)
+ * settles only when the other branch is cancelled too, which would stall fail-fast paths.
+ */
+function cancelSafely(target: { cancel?: () => unknown } | null | undefined): void {
+  try {
+    Promise.resolve(target?.cancel?.()).catch(() => {});
+  } catch {
+    // Swallow synchronous cancellation errors (e.g., locked, closed, or errored streams).
   }
 }
 
 function isRedirectRejection(err: unknown): boolean {
-  if (!err || typeof err !== 'object') {
-    return false;
-  }
-  const e = err as { message?: unknown; cause?: unknown };
-  if (typeof e.message === 'string' && /redirect/i.test(e.message)) {
-    return true;
-  }
-  if (e.cause && typeof e.cause === 'object') {
-    const c = e.cause as { message?: unknown };
-    if (typeof c.message === 'string' && /redirect/i.test(c.message)) {
+  try {
+    if (!err || typeof err !== 'object') {
+      return false;
+    }
+    const e = err as { message?: unknown; cause?: unknown };
+    if (typeof e.message === 'string' && /redirect/i.test(e.message)) {
       return true;
     }
+    if (e.cause && typeof e.cause === 'object') {
+      const c = e.cause as { message?: unknown };
+      if (typeof c.message === 'string' && /redirect/i.test(c.message)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
   }
-  return false;
 }
 
 async function readBoundedText(response: Response, maxBytes: number, signal?: AbortSignal): Promise<string> {
   if (signal?.aborted) {
-    await cancelBodySafely(response);
+    cancelSafely(response.body);
     throw abortReason(signal);
   }
 
@@ -649,7 +685,7 @@ async function readBoundedText(response: Response, maxBytes: number, signal?: Ab
   if (rawContentLength && /^[0-9]+$/.test(rawContentLength)) {
     const declaredBytes = Number(rawContentLength);
     if (!Number.isNaN(declaredBytes) && declaredBytes > maxBytes) {
-      await cancelBodySafely(response);
+      cancelSafely(response.body);
       throw new ResponseTooLargeError();
     }
   }
@@ -664,12 +700,12 @@ async function readBoundedText(response: Response, maxBytes: number, signal?: Ab
     const abortPromise = signal
       ? new Promise<never>((_, reject) => {
           if (signal.aborted) {
-            void reader.cancel().catch(() => {});
+            cancelSafely(reader);
             reject(abortReason(signal));
             return;
           }
           onAbort = () => {
-            void reader.cancel().catch(() => {});
+            cancelSafely(reader);
             reject(abortReason(signal));
           };
           signal.addEventListener('abort', onAbort, { once: true });
@@ -707,7 +743,7 @@ async function readBoundedText(response: Response, maxBytes: number, signal?: Ab
         signal.removeEventListener('abort', onAbort);
       }
       if (!completed) {
-        await reader.cancel().catch(() => {});
+        cancelSafely(reader);
       }
       try {
         reader.releaseLock();
@@ -715,7 +751,7 @@ async function readBoundedText(response: Response, maxBytes: number, signal?: Ab
         // Ignore if lock was already released.
       }
       if (!completed) {
-        await cancelBodySafely(response);
+        cancelSafely(response.body);
       }
     }
     const merged = new Uint8Array(totalBytes);
@@ -760,7 +796,7 @@ async function readBoundedText(response: Response, maxBytes: number, signal?: Ab
       signal.removeEventListener('abort', onAbort);
     }
     if (!completed) {
-      await cancelBodySafely(response);
+      cancelSafely(response.body);
     }
   }
 }
@@ -797,7 +833,7 @@ class SafeClock implements Clock {
       if (!this.#loggedError) {
         this.#loggedError = true;
         this.#logger.log('error', 'argus: Clock threw an error, falling back to system clock', {
-          type: err instanceof Error ? err.name : typeof err,
+          type: safeErrorType(err),
         });
       }
     }
@@ -918,7 +954,8 @@ export class ArgusClient {
 
   /**
    * Number of outcome reports passed to `recordOutcomeAsync` that never reached Argus.
-   * Reports with an empty `decisionId` (fail-open decisions) are not counted.
+   * Reports rejected synchronously for a missing/invalid `decisionId`, an invalid `type`,
+   * or a disabled client are not counted.
    */
   get droppedOutcomes(): number {
     return this.#droppedOutcomes;
@@ -945,7 +982,7 @@ export class ArgusClient {
       return e164;
     } catch (err) {
       this.#logger.log('error', 'argus: phone normalizer threw an error, phone signals omitted', {
-        type: err instanceof Error ? err.name : typeof err,
+        type: safeErrorType(err),
       });
       return undefined;
     }
@@ -1048,7 +1085,7 @@ export class ArgusClient {
     } catch (err) {
       this.#logger.log('error', 'argus: unexpected error during evaluation, failing open', {
         op,
-        type: err instanceof Error ? err.name : typeof err,
+        type: safeErrorType(err),
       });
       return makeFailOpenDecision(
         this.#makeError({
@@ -1215,7 +1252,7 @@ export class ArgusClient {
     } catch (err) {
       this.#logger.log('error', 'argus: unexpected error recording outcome', {
         op,
-        type: err instanceof Error ? err.name : typeof err,
+        type: safeErrorType(err),
       });
       const error = this.#makeError({
         op,
@@ -1238,7 +1275,7 @@ export class ArgusClient {
    * Queues an outcome report for background delivery off the request path.
    *
    * Bounded by `config.maxAsyncOutcomes` (default 256) with bounded concurrent HTTP
-   * deliveries (max 8). Retries once after 250ms on transport error while the `events`
+   * deliveries (max 16). Retries once after 250ms on transport error while the `events`
    * circuit breaker is closed. Returns `true` if queued, `false` if skipped or dropped
    * (disabled, blank/invalid `decisionId`, invalid `type`, shut down, or queue full).
    */
@@ -1293,7 +1330,7 @@ export class ArgusClient {
     } catch (err) {
       this.#logger.log('error', 'argus: unexpected error queuing async outcome', {
         op: 'events',
-        type: err instanceof Error ? err.name : typeof err,
+        type: safeErrorType(err),
       });
       return false;
     }
@@ -1314,6 +1351,7 @@ export class ArgusClient {
 
     let onDrained: (() => void) | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
 
     try {
       if (this.#pendingAsyncCount === 0) {
@@ -1337,6 +1375,7 @@ export class ArgusClient {
 
       const timeoutPromise = new Promise<boolean>((resolve) => {
         timer = setTimeout(() => {
+          timedOut = true;
           resolve(false);
         }, timeoutMs);
       });
@@ -1353,6 +1392,13 @@ export class ArgusClient {
       if (this.#draining === 0) {
         for (const retryTimer of this.#retryTimers) {
           retryTimer.unref?.();
+        }
+        if (timedOut) {
+          // Only the (at most 16) requests already on the wire may outlive a timed-out shutdown.
+          for (const item of this.#asyncQueue.splice(0)) {
+            this.#dropOutcome(item.input, 'shut_down');
+            this.#finishPendingOutcome();
+          }
         }
       }
     }
@@ -1527,7 +1573,7 @@ export class ArgusClient {
     } catch (err) {
       this.#logger.log('error', 'argus: unexpected error delivering async outcome', {
         op: 'events',
-        type: err instanceof Error ? err.name : typeof err,
+        type: safeErrorType(err),
       });
       this.#dropOutcome(item.input, Reasons.InternalError);
     } finally {
@@ -1893,7 +1939,7 @@ export class ArgusClient {
     }> => {
       const response = await this.#fetch(url, init);
       if (reqController.signal.aborted) {
-        await cancelBodySafely(response);
+        cancelSafely(response.body);
         throw abortReason(reqController.signal);
       }
       const text = await readBoundedText(response, MAX_RESPONSE_BYTES, reqController.signal);
@@ -1940,9 +1986,15 @@ export class ArgusClient {
         };
       }
 
+      let rawDetail: unknown;
+      try {
+        rawDetail = err instanceof Error ? err.message : err;
+      } catch {
+        rawDetail = '[unserializable error]';
+      }
       const detail = isRedirectRejection(err)
         ? 'redirect refused; check baseUrl'
-        : this.#logger.redact(err instanceof Error ? err.message : String(err));
+        : this.#logger.redact(rawDetail as string);
 
       return {
         ok: false,

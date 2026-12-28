@@ -12,38 +12,47 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **Breaking (`argus-doctor --json` CLI output):** Standardized `argus-doctor --json` to the
   canonical cross-SDK JSON schema v2 (`schema_version: 2`, `sdk: "argus-ts"`, `version`,
   `base_url`, `ok`, `checks`, and optional `latency_ms` / `recommended_timeouts_ms` with
-  snake_case keys, omitted under `--no-network`). Programmatic `runDoctor()` callers keep
-  the camelCase `DoctorReport` type, with new `toDoctorJsonReport()` and `formatDoctorJson()`
-  helpers exported from `cli/doctor`.
+  snake_case keys, omitted under `--no-network`). Within `latency_ms`, `keep_alive_p95` is
+  optional across PanoptID SDKs (populated by `argus-ts` when pooled network checks run).
+  Programmatic `runDoctor()` keeps the camelCase `DoctorReport` type, with internal
+  `toDoctorJsonReport()` and `formatDoctorJson()` formatting helpers for CLI output.
 - Aligned `SECURITY.md` with organization-wide private vulnerability reporting
   (`security@panoptid.online`, GitHub Security Advisories, 48-hour acknowledgement SLA, no
-  public-issue fallback).
+  public-issue fallback, and links to the organization-wide `panoptid/.github` security policy).
+- Normalized `ArgusError.cause` chains to redacted plain `Error` instances (stripping
+  arbitrary enumerable properties while preserving safe uppercase system error `code` values
+  such as `ECONNREFUSED`).
 
 ### Fixed
 
 - Cached clamped `remoteOpenUntil` timestamps from shared `BreakerStore` entries in the local
-  breaker so corrupt far-future open timestamps cannot slide 1 hour forward on every request
-  or spam store reads / warning logs.
+  breaker and matched the pinned raw timestamp first so corrupt far-future open timestamps
+  cannot slide 1 hour forward, re-open during their final hour, or spam store reads / warning
+  logs.
 - Counted short caller-wait timeouts (`< 50 ms`) toward `SharedBreakerStore` cooldown and
   prevented late store resolutions from clearing active cooldowns.
 - Propagated `AbortSignal` into response body reads, rejected oversized `Content-Length`
-  headers early, raced the `arrayBuffer()` fallback against abort/timeout, and cancelled
-  `response.body` across abort, timeout, and size-cap paths.
-- Redacted `ArgusError.cause` chains and RFC 9457 `ArgusError.problem` string fields through
-  the client redactor before attaching, and added redacting `toJSON()` and
-  `util.inspect.custom` serializers.
+  headers early, raced the `arrayBuffer()` fallback against abort/timeout, and triggered
+  non-blocking `response.body` / `reader` cancellation across abort, timeout, and size-cap
+  paths so cloned/teed streams still fail fast.
+- Redacted `ArgusError.cause` chains (including multi-line secrets in stack headers, non-string
+  `name`/`message`, and hostile throwing getters/proxies) and RFC 9457 `ArgusError.problem`
+  string fields through the client redactor before attaching, and added redacting `toJSON()`
+  and `util.inspect.custom` serializers.
 - Hardened `argus-doctor`: caught invalid `ArgusClient` config errors (such as spaced API keys)
   as structured `config` check failures, enforced a total request deadline timer per probe,
-  hardened `redactUrl` against C1 controls, Unicode Bidi overrides, and `arg_*` tokens, and
-  sanitized CLI stderr errors without echoing values after `=`.
-- Hardened Express and Fastify adapters: logged/exposed redacted `extractInput` errors via
+  hardened `redactUrl` against C1 controls, Unicode Bidi overrides, and `arg_*` tokens (including
+  in accepted `base_url` outputs), and sanitized CLI stderr errors without echoing values after `=`.
+- Hardened Express and Fastify adapters: logged rate-limited redacted `error`-level diagnostics
+  (visible even with the default client logger) and exposed redacted `extractInput` errors via
   optional `logger` / `onExtractError` while preserving fail-open, added a single-call `next`
   guard catching synchronous `next()` throws in Express, and wrapped `getOutcome()` in
   `try/catch` across both finish-listener and fallback paths.
 - Validated non-empty UUIDv7 `decisionId` synchronously in `recordOutcomeAsync` before
   consuming queue slots, capped concurrent in-flight outcome fetches independently of
-  `maxAsyncOutcomes`, and re-`unref()`'d pending retry timers when `shutdown(timeoutMs)`
-  times out.
+  `maxAsyncOutcomes` (max 16 concurrent HTTP deliveries), and dropped undelivered queued
+  outcomes while `unref()`'ing pending retry timers when `shutdown(timeoutMs)` times out so
+  processes exit promptly.
 
 ## [1.1.0] - 2026-12-22
 

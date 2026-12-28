@@ -214,11 +214,16 @@ export class SharedBreakerStore {
     }
     const wasHealthy = this.#downUntilMs === 0;
     this.#downUntilMs = this.#clock.now() + BREAKER_STORE_COOLDOWN_MS;
-    const message = err instanceof Error ? err.message : String(err);
+    let rawMessage: unknown;
+    try {
+      rawMessage = err instanceof Error ? err.message : err;
+    } catch {
+      rawMessage = '[unserializable error]';
+    }
     this.#logger.log(
       wasHealthy ? 'warn' : 'debug',
       'argus: breaker store failed, circuit breaker state is not shared for a while',
-      { error: this.#logger.redact(message), retry_in_ms: BREAKER_STORE_COOLDOWN_MS },
+      { error: this.#logger.redact(rawMessage as string), retry_in_ms: BREAKER_STORE_COOLDOWN_MS },
     );
   }
 
@@ -397,7 +402,13 @@ export class RouteBreaker {
             ? remote.openUntilMs
             : 0;
         let remoteOpenUntil: number;
-        if (rawRemoteOpenUntil > nowMs + MAX_BREAKER_OPEN_DURATION_MS) {
+        if (
+          this.#clampedRemoteEffectiveUntilMs > 0 &&
+          rawRemoteOpenUntil === this.#clampedRemoteRawUntilMs
+        ) {
+          // Same corrupt entry as before, even once it is less than 1h away: its period is already over or capped.
+          remoteOpenUntil = this.#clampedRemoteEffectiveUntilMs;
+        } else if (rawRemoteOpenUntil > nowMs + MAX_BREAKER_OPEN_DURATION_MS) {
           if (this.#clampedRemoteEffectiveUntilMs > 0 && rawRemoteOpenUntil <= this.#clampedRemoteRawUntilMs) {
             // Already observed this corrupt far-future timestamp; keep its original 1h cap so it cannot slide forward.
             remoteOpenUntil = this.#clampedRemoteEffectiveUntilMs;

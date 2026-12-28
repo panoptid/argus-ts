@@ -124,10 +124,11 @@ argus.recordOutcomeAsync({
 ```
 
 `recordOutcomeAsync` returns immediately (`boolean` indicating whether it was queued).
-A report that fails with a transport error is retried once after 250 ms while the `events`
-circuit breaker is closed; Argus deduplicates it. Reports that are lost anyway are logged
-at `warn` level (rate-limited to once every 10 seconds) and counted in
-`argus.droppedOutcomes`. Drain in-flight reports before exiting:
+Pending reports are bounded by `maxAsyncOutcomes` (default `256`) and delivered with up to
+16 concurrent HTTP requests. A report that fails with a transport error is retried once
+after 250 ms while the `events` circuit breaker is closed; Argus deduplicates it. Reports
+that are lost anyway are logged at `warn` level (rate-limited to once every 10 seconds)
+and counted in `argus.droppedOutcomes`. Drain in-flight reports before exiting:
 
 ```ts
 process.once('SIGTERM', async () => {
@@ -252,7 +253,11 @@ try {
 
 ## Framework adapters (Express, Fastify, NestJS)
 
-All adapters are zero-dependency subpath exports with structural types.
+All adapters are zero-dependency subpath exports with structural types. Both
+`createArgusMiddleware` (Express) and `createArgusPreHandler` (Fastify) also accept
+optional `logger` and `onExtractError` options to observe redacted `extractInput`
+failures while preserving fail-open behavior (rate-limited `error`-level diagnostics fall
+back to the client logger by default).
 
 > **Proxy header trust (`trustedHeader`):** `extractExpressClientIp` and
 > `extractFastifyClientIp` accept an optional `trustedHeader` **strictly for single-value
@@ -388,7 +393,7 @@ config object from `ARGUS_*` environment variables via `configFromEnv()`.
 | `breakerMisconfigurationThreshold` | `2` | Consecutive 401/403/404 responses that open a route breaker |
 | `breakerMaxRetryAfterMs` | `30000` | Cap on HTTP 429 `Retry-After` pause (`1000..300000`) |
 | `idempotencyKeyPrefix` | `''` | Prefix for `Idempotency-Key` (`^[A-Za-z0-9._:-]{0,64}$`) |
-| `maxAsyncOutcomes` | `256` | Bounded in-flight queue for `recordOutcomeAsync` |
+| `maxAsyncOutcomes` | `256` | Bounded queue for `recordOutcomeAsync` (up to 16 concurrent HTTP deliveries) |
 | `disabled` | `false` | Fail open immediately without network access or credential validation |
 
 Second-argument `ArgusClientOptions`:

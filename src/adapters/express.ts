@@ -1,37 +1,22 @@
 import type { ArgusClient } from '../client.js';
 import { redactErrorCause } from '../errors.js';
 import { parseCanonicalIp } from '../ip.js';
-import { createRedactor, SafeLogger, type ArgusLogger, type LogLevel, type Redactor } from '../redact.js';
+import { RateLimiter, type ArgusLogger } from '../redact.js';
 import { EventTypes, type Decision, type EvaluateInput, type EventType, type OutcomeInput } from '../types.js';
+import { getClientRedactor, logAdapterError } from './_internal.js';
 
-const ARGUS_CLIENT_LOG_SYMBOL = Symbol.for('PANOPTID_ARGUS_CLIENT_LOG');
-const ARGUS_CLIENT_REDACT_SYMBOL = Symbol.for('PANOPTID_ARGUS_CLIENT_REDACT');
-const FALLBACK_REDACTOR: Redactor = createRedactor();
+const outcomeErrorLoggers = new WeakMap<object, RateLimiter>();
 
-function getClientRedactor(client: ArgusClient): Redactor {
-  const candidate = (client as unknown as Record<PropertyKey, unknown> | null)?.[ARGUS_CLIENT_REDACT_SYMBOL];
-  return typeof candidate === 'function' ? (candidate as Redactor) : FALLBACK_REDACTOR;
-}
-
-function logAdapterWarn(
-  client: ArgusClient,
-  logger: ArgusLogger | undefined,
-  redactor: Redactor,
-  message: string,
-  context: Record<string, unknown>,
-): void {
-  try {
-    if (logger) {
-      new SafeLogger(logger, redactor).log('warn', message, context);
-      return;
+function getOutcomeErrorLimiter(client: ArgusClient): RateLimiter {
+  if (client && typeof client === 'object') {
+    let limiter = outcomeErrorLoggers.get(client);
+    if (!limiter) {
+      limiter = new RateLimiter();
+      outcomeErrorLoggers.set(client, limiter);
     }
-    const clientLog = (client as unknown as Record<PropertyKey, unknown> | null)?.[ARGUS_CLIENT_LOG_SYMBOL];
-    if (typeof clientLog === 'function') {
-      (clientLog as (level: LogLevel, msg: string, ctx?: Record<string, unknown>) => void)('warn', message, context);
-    }
-  } catch {
-    // Logging errors must never interfere with request handling.
+    return limiter;
   }
+  return new RateLimiter();
 }
 
 /**
@@ -116,7 +101,7 @@ export interface ExpressArgusMiddlewareOptions<
   readonly extractInput: (req: TReq) => EvaluateInput | Promise<EvaluateInput>;
   /** Key in `res.locals` where the `Decision` is stored. Default: `'argusDecision'`. */
   readonly localsKey?: string;
-  /** Optional logger for redacted warnings when `extractInput` or handlers fail. Falls back to the client's logger. */
+  /** Optional logger for rate-limited redacted errors when `extractInput` or handlers fail. Falls back to the client's logger. */
   readonly logger?: ArgusLogger;
   /** Optional hook invoked with a redacted error when `extractInput` throws (middleware still fails open). */
   readonly onExtractError?: (error: Error, req: TReq) => Promise<void> | void;
@@ -136,6 +121,9 @@ export function createArgusMiddleware<
   const eventType = options.eventType ?? EventTypes.OtpSend;
   const localsKey = options.localsKey ?? 'argusDecision';
   const redactor = getClientRedactor(client);
+  const extractErrorLog = new RateLimiter();
+  const nextErrorLog = new RateLimiter();
+  const handlerErrorLog = new RateLimiter();
 
   return (req: TReq, res: TRes, next: ExpressNextFunction): void => {
     let nextCalled = false;
@@ -152,7 +140,7 @@ export function createArgusMiddleware<
         }
       } catch (nextErr) {
         const safeErr = redactErrorCause(nextErr, redactor) ?? new Error('next() threw');
-        logAdapterWarn(client, options.logger, redactor, 'argus: Express next() threw synchronously', {
+        logAdapterError(client, options.logger, redactor, nextErrorLog, 'argus: Express next() threw synchronously', {
           adapter: 'express',
           type: safeErr.name,
           error: safeErr.message,
@@ -168,11 +156,18 @@ export function createArgusMiddleware<
       } catch (err) {
         // Fail open: an unexpected error in input extraction never blocks user traffic.
         const safeErr = redactErrorCause(err, redactor) ?? new Error('extractInput failed');
-        logAdapterWarn(client, options.logger, redactor, 'argus: extractInput threw an error, failing open', {
-          adapter: 'express',
-          type: safeErr.name,
-          error: safeErr.message,
-        });
+        logAdapterError(
+          client,
+          options.logger,
+          redactor,
+          extractErrorLog,
+          'argus: extractInput threw an error, failing open',
+          {
+            adapter: 'express',
+            type: safeErr.name,
+            error: safeErr.message,
+          },
+        );
         if (options.onExtractError) {
           try {
             const hookResult = options.onExtractError(safeErr, req);
@@ -205,10 +200,11 @@ export function createArgusMiddleware<
       } catch (err) {
         if (nextCalled) {
           const safeErr = redactErrorCause(err, redactor) ?? new Error('Argus decision handler failed');
-          logAdapterWarn(
+          logAdapterError(
             client,
             options.logger,
             redactor,
+            handlerErrorLog,
             'argus: Express decision handler threw after next() was already called',
             {
               adapter: 'express',
@@ -237,6 +233,7 @@ export function recordOutcomeOnFinish(
   getOutcome: () => OutcomeInput | undefined,
 ): void {
   const redactor = getClientRedactor(client);
+  const outcomeErrorLog = getOutcomeErrorLimiter(client);
   const submit = (): void => {
     try {
       const outcome = getOutcome();
@@ -245,11 +242,18 @@ export function recordOutcomeOnFinish(
       }
     } catch (err) {
       const safeErr = redactErrorCause(err, redactor) ?? new Error('getOutcome failed');
-      logAdapterWarn(client, undefined, redactor, 'argus: getOutcome threw an error, outcome skipped', {
-        adapter: 'express',
-        type: safeErr.name,
-        error: safeErr.message,
-      });
+      logAdapterError(
+        client,
+        undefined,
+        redactor,
+        outcomeErrorLog,
+        'argus: getOutcome threw an error, outcome skipped',
+        {
+          adapter: 'express',
+          type: safeErr.name,
+          error: safeErr.message,
+        },
+      );
     }
   };
 

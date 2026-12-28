@@ -130,6 +130,7 @@ export function parseProblem(raw: unknown): Problem | undefined {
 const MAX_CAUSE_DEPTH = 5;
 const DEFAULT_ERROR_REDACTOR: Redactor = createRedactor();
 const REDACTED_CAUSE_BRAND = Symbol('argus.redactedCause');
+const SAFE_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{1,63}$/;
 
 export function markRedactedCause<T extends Error>(err: T): T {
   Object.defineProperty(err, REDACTED_CAUSE_BRAND, {
@@ -142,17 +143,35 @@ export function markRedactedCause<T extends Error>(err: T): T {
 }
 
 function isRedactedCause(value: unknown): value is Error {
-  return (
-    value instanceof Error &&
-    (value as unknown as Record<PropertyKey, unknown>)[REDACTED_CAUSE_BRAND] === true
-  );
+  try {
+    return (
+      value instanceof Error &&
+      (value as unknown as Record<PropertyKey, unknown>)[REDACTED_CAUSE_BRAND] === true
+    );
+  } catch {
+    return false;
+  }
 }
 
-function redactStackLines(stack: string, redact: Redactor): string {
-  return stack
-    .split(/\r?\n/)
-    .map((line) => redact(line))
-    .join('\n');
+function extractSafeErrorCode(cause: object, redact: Redactor): string | undefined {
+  try {
+    const raw = (cause as { code?: unknown }).code;
+    if (typeof raw === 'string' && SAFE_ERROR_CODE_PATTERN.test(raw) && redact(raw) === raw) {
+      return raw;
+    }
+  } catch {
+    // Ignore throwing `code` getters.
+  }
+  return undefined;
+}
+
+/**
+ * Rebuilds a stack from the already-redacted header and the frame lines only, so a
+ * multi-line message (or secret) can never survive line-by-line redaction.
+ */
+export function redactStack(name: string, message: string, stack: string, redact: Redactor): string {
+  const frames = stack.split(/\r?\n/).filter((line) => /^\s+at\s/.test(line));
+  return [`${name}: ${message}`, ...frames.map((line) => redact(line))].join('\n');
 }
 
 /**
@@ -180,67 +199,84 @@ function redactCauseInner(
   seen: WeakSet<object>,
   depth: number,
 ): Error | undefined {
-  if (cause === undefined || cause === null) {
-    return undefined;
-  }
-  if (depth >= MAX_CAUSE_DEPTH) {
-    const truncated = new Error('[cause chain truncated]');
-    truncated.stack = `${truncated.name}: ${truncated.message}`;
-    return markRedactedCause(truncated);
-  }
-  if (cause instanceof Error) {
-    if (seen.has(cause)) {
-      const circular = new Error('[circular cause]');
-      circular.stack = `${circular.name}: ${circular.message}`;
-      return markRedactedCause(circular);
+  try {
+    if (cause === undefined || cause === null) {
+      return undefined;
     }
-    seen.add(cause);
+    if (depth >= MAX_CAUSE_DEPTH) {
+      const truncated = new Error('[cause chain truncated]');
+      truncated.stack = `${truncated.name}: ${truncated.message}`;
+      return markRedactedCause(truncated);
+    }
+    if (cause instanceof Error) {
+      if (seen.has(cause)) {
+        const circular = new Error('[circular cause]');
+        circular.stack = `${circular.name}: ${circular.message}`;
+        return markRedactedCause(circular);
+      }
+      seen.add(cause);
 
-    const safeName = redact(cause.name || 'Error');
-    const safeMessage = redact(cause.message ?? '');
-    const aggErrors = (cause as { errors?: unknown }).errors;
-    const rawNested =
-      'cause' in cause && cause.cause !== undefined
-        ? cause.cause
-        : Array.isArray(aggErrors) && aggErrors.length > 0
-          ? aggErrors[0]
-          : undefined;
-    const safeNested =
-      rawNested !== undefined ? redactCauseInner(rawNested, redact, seen, depth + 1) : undefined;
+      const safeName = redact(cause.name || 'Error');
+      const safeMessage = redact(cause.message ?? '');
+      const aggErrors = (cause as { errors?: unknown }).errors;
+      const rawNested =
+        'cause' in cause && cause.cause !== undefined
+          ? cause.cause
+          : Array.isArray(aggErrors) && aggErrors.length > 0
+            ? aggErrors[0]
+            : undefined;
+      const safeNested =
+        rawNested !== undefined ? redactCauseInner(rawNested, redact, seen, depth + 1) : undefined;
 
-    const safeErr = new Error(safeMessage, safeNested !== undefined ? { cause: safeNested } : undefined);
-    safeErr.name = safeName;
-    if (typeof cause.stack === 'string') {
-      safeErr.stack = redactStackLines(cause.stack, redact);
+      const safeErr = new Error(safeMessage, safeNested !== undefined ? { cause: safeNested } : undefined);
+      safeErr.name = safeName;
+      const safeCode = extractSafeErrorCode(cause, redact);
+      if (safeCode !== undefined) {
+        (safeErr as Error & { code?: string }).code = safeCode;
+      }
+      if (typeof cause.stack === 'string') {
+        safeErr.stack = redactStack(safeName, safeMessage, cause.stack, redact);
+      }
+      return markRedactedCause(safeErr);
     }
-    return markRedactedCause(safeErr);
-  }
-  if (typeof cause === 'object') {
-    if (seen.has(cause)) {
-      const circular = new Error('[circular cause]');
-      circular.stack = `${circular.name}: ${circular.message}`;
-      return markRedactedCause(circular);
+    if (typeof cause === 'object') {
+      if (seen.has(cause)) {
+        const circular = new Error('[circular cause]');
+        circular.stack = `${circular.name}: ${circular.message}`;
+        return markRedactedCause(circular);
+      }
+      seen.add(cause);
+      let text: string;
+      try {
+        const rawMsg = (cause as { message?: unknown }).message;
+        text = typeof rawMsg === 'string' ? rawMsg : String(cause);
+      } catch {
+        text = '[unserializable cause]';
+      }
+      const safeErr = new Error(redact(text));
+      const safeCode = extractSafeErrorCode(cause, redact);
+      if (safeCode !== undefined) {
+        (safeErr as Error & { code?: string }).code = safeCode;
+      }
+      safeErr.stack = `${safeErr.name}: ${safeErr.message}`;
+      return markRedactedCause(safeErr);
     }
-    seen.add(cause);
-    let text: string;
-    try {
-      const rawMsg = (cause as { message?: unknown }).message;
-      text = typeof rawMsg === 'string' ? rawMsg : String(cause);
-    } catch {
-      text = '[unserializable cause]';
-    }
-    const safeErr = new Error(redact(text));
+    const safeErr = new Error(redact(String(cause)));
     safeErr.stack = `${safeErr.name}: ${safeErr.message}`;
     return markRedactedCause(safeErr);
+  } catch {
+    // Hostile getters or proxies must never turn error handling itself into a failure.
+    const opaque = new Error('[unserializable cause]');
+    opaque.stack = `${opaque.name}: ${opaque.message}`;
+    return markRedactedCause(opaque);
   }
-  const safeErr = new Error(redact(String(cause)));
-  safeErr.stack = `${safeErr.name}: ${safeErr.message}`;
-  return markRedactedCause(safeErr);
 }
 
 /**
  * Wraps and redacts an arbitrary thrown cause (and its nested `cause` chain) so secrets,
  * tokens, phone-like digit runs, and arbitrary enumerable properties never leak into logs.
+ * Standard uppercase system error `code` values (such as `ECONNREFUSED`) are preserved
+ * when safe.
  */
 export function redactErrorCause(cause: unknown, redact: Redactor = DEFAULT_ERROR_REDACTOR): Error | undefined {
   return redactCauseInner(cause, redact, new WeakSet<object>(), 0);
@@ -252,34 +288,40 @@ function serializeRedactedCause(
   seen: WeakSet<object>,
   depth: number,
 ): Record<string, unknown> | undefined {
-  if (cause === undefined || cause === null) {
-    return undefined;
-  }
-  if (depth >= MAX_CAUSE_DEPTH) {
-    return { name: 'Error', message: '[cause chain truncated]' };
-  }
-  if (cause instanceof Error) {
-    if (seen.has(cause)) {
-      return { name: 'Error', message: '[circular cause]' };
+  try {
+    if (cause === undefined || cause === null) {
+      return undefined;
     }
-    seen.add(cause);
-    const nested =
-      'cause' in cause && cause.cause !== undefined
-        ? serializeRedactedCause(cause.cause, redact, seen, depth + 1)
-        : undefined;
-    return {
-      name: redact(cause.name || 'Error'),
-      message: redact(cause.message ?? ''),
-      ...(nested !== undefined ? { cause: nested } : {}),
-    };
-  }
-  if (typeof cause === 'object') {
-    if (seen.has(cause)) {
-      return { name: 'Error', message: '[circular cause]' };
+    if (depth >= MAX_CAUSE_DEPTH) {
+      return { name: 'Error', message: '[cause chain truncated]' };
     }
-    seen.add(cause);
+    if (cause instanceof Error) {
+      if (seen.has(cause)) {
+        return { name: 'Error', message: '[circular cause]' };
+      }
+      seen.add(cause);
+      const nested =
+        'cause' in cause && cause.cause !== undefined
+          ? serializeRedactedCause(cause.cause, redact, seen, depth + 1)
+          : undefined;
+      const safeCode = extractSafeErrorCode(cause, redact);
+      return {
+        name: redact(cause.name || 'Error'),
+        message: redact(cause.message ?? ''),
+        ...(safeCode !== undefined ? { code: safeCode } : {}),
+        ...(nested !== undefined ? { cause: nested } : {}),
+      };
+    }
+    if (typeof cause === 'object') {
+      if (seen.has(cause)) {
+        return { name: 'Error', message: '[circular cause]' };
+      }
+      seen.add(cause);
+    }
+    return { name: 'Error', message: redact(String(cause)) };
+  } catch {
+    return { name: 'Error', message: '[unserializable cause]' };
   }
-  return { name: 'Error', message: redact(String(cause)) };
 }
 
 export interface ArgusErrorInit {

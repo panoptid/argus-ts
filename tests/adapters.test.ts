@@ -406,10 +406,22 @@ test('Express and Fastify adapters safely log/expose extractInput errors, guard 
     assert.equal(nextArg, undefined);
     assert.equal(expressHookErrors.length, 1);
     assertNoLeaks(expressHookErrors[0]!.message);
-    assert.equal(customLogs.count('warn', 'extractInput threw'), 1);
+    assert.equal(customLogs.count('error', 'extractInput threw'), 1);
     assertNoLeaks(customLogs.dump());
 
-    // 2. Fastify extractInput error: logs redacted warning to client logger, calls onExtractError, fails open.
+    // Rate-limiting suppresses repeated extractInput log spam while still invoking onExtractError and failing open.
+    const nextArgRepeat = await new Promise<unknown>((resolve) => {
+      expressExtractMw(
+        { ip: TEST_IP, headers: {} },
+        { locals: {}, status() { return this; }, json() { return this; } },
+        (err?: unknown) => resolve(err),
+      );
+    });
+    assert.equal(nextArgRepeat, undefined);
+    assert.equal(expressHookErrors.length, 2);
+    assert.equal(customLogs.count('error', 'extractInput threw'), 1);
+
+    // 2. Fastify extractInput error: logs redacted error to client logger, calls onExtractError, fails open.
     const fastifyHookErrors: Error[] = [];
     const fastifyExtractPre = createArgusPreHandler(f.client, {
       extractInput: async () => {
@@ -426,15 +438,16 @@ test('Express and Fastify adapters safely log/expose extractInput errors, guard 
     );
     assert.equal(fastifyHookErrors.length, 1);
     assertNoLeaks(fastifyHookErrors[0]!.message);
-    assert.equal(f.logs.count('warn', 'extractInput threw'), 1);
+    assert.equal(f.logs.count('error', 'extractInput threw'), 1);
     assertNoLeaks(f.logs.dump());
 
-    // 3. Express onChallenge calling next() then throwing: next() must be called ONCE, never double-invoked.
+    // 3. Express onChallenge calling next() twice or throwing after next(): underlying next() must be called ONCE.
     let challengeNextCalls = 0;
     const challengeNextArgs: unknown[] = [];
     const challengeMw = createArgusMiddleware(f.client, {
       extractInput: (req) => ({ ip: extractExpressClientIp(req) }),
       onChallenge: (_req, _res, next) => {
+        next();
         next();
         throw new Error('exploded after next()');
       },
@@ -448,11 +461,11 @@ test('Express and Fastify adapters safely log/expose extractInput errors, guard 
       },
     );
     await new Promise((r) => setTimeout(r, 40));
-    assert.equal(challengeNextCalls, 1, 'next() must not be double-invoked when onChallenge throws after next()');
+    assert.equal(challengeNextCalls, 1, 'next() must not be double-invoked by double call or throw after next()');
     assert.deepEqual(challengeNextArgs, [undefined]);
-    assert.equal(f.logs.count('warn', 'after next() was already called'), 1);
+    assert.equal(f.logs.count('error', 'after next() was already called'), 1);
 
-    // 4. Express synchronous next() throwing: caught without unhandled rejection.
+    // 4. Express synchronous next() throwing: caught without unhandled rejection and logged at error level.
     f.server.respond(jsonReply(200, ALLOW_BODY));
     const allowMw = createArgusMiddleware(f.client, {
       extractInput: (req) => ({ ip: extractExpressClientIp(req) }),
@@ -468,7 +481,7 @@ test('Express and Fastify adapters safely log/expose extractInput errors, guard 
     );
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(syncThrowCalled, true);
-    assert.equal(f.logs.count('warn', 'next() threw synchronously'), 1);
+    assert.equal(f.logs.count('error', 'next() threw synchronously'), 1);
     assertNoLeaks(f.logs.dump());
 
     // 5. recordOutcomeOnFinish wraps throwing getOutcome() in BOTH res.once and fallback (no res.once) paths.
@@ -491,7 +504,9 @@ test('Express and Fastify adapters safely log/expose extractInput errors, guard 
         fn();
       }
     });
+    assert.equal(f.logs.count('error', 'getOutcome threw'), 1);
 
+    // Second throw on the same client within 10s is caught and rate-limited.
     const resWithoutOnce: ExpressResponseLike = {
       locals: {},
       status() { return this; },
@@ -502,8 +517,22 @@ test('Express and Fastify adapters safely log/expose extractInput errors, guard 
         throw new Error(`fallback boom ${TEST_API_KEY}`);
       });
     });
-    assert.equal(f.logs.count('warn', 'getOutcome threw'), 2);
+    assert.equal(f.logs.count('error', 'getOutcome threw'), 1);
     assertNoLeaks(f.logs.dump());
+
+    // Fallback (no res.once) path logs at error level on a fresh client.
+    const f2 = await createFixture(jsonReply(200, ALLOW_BODY));
+    try {
+      assert.doesNotThrow(() => {
+        recordOutcomeOnFinish(f2.client, resWithoutOnce, () => {
+          throw new Error(`fallback boom ${TEST_API_KEY}`);
+        });
+      });
+      assert.equal(f2.logs.count('error', 'getOutcome threw'), 1);
+      assertNoLeaks(f2.logs.dump());
+    } finally {
+      await f2.close();
+    }
 
     await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(unhandled, [], 'adapter error paths must produce zero unhandled rejections');
