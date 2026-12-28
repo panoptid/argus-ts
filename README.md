@@ -128,7 +128,10 @@ Pending reports are bounded by `maxAsyncOutcomes` (default `256`) and delivered 
 16 concurrent HTTP requests. A report that fails with a transport error is retried once
 after 250 ms while the `events` circuit breaker is closed; Argus deduplicates it. Reports
 that are lost anyway are logged at `warn` level (rate-limited to once every 10 seconds)
-and counted in `argus.droppedOutcomes`. Drain in-flight reports before exiting:
+and counted in `argus.droppedOutcomes`. Drain in-flight reports before exiting (if
+`shutdown(timeoutMs)` times out with no other active drain, remaining queued reports are
+discarded into `droppedOutcomes` and retry timers are unref'd so the process can exit
+promptly):
 
 ```ts
 process.once('SIGTERM', async () => {

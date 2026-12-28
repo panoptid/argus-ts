@@ -308,39 +308,42 @@ test('recordOutcomeAsync rejects blank/invalid decisionId synchronously without 
   }
 });
 
-test('recordOutcomeAsync bounds concurrent in-flight outcome HTTP fetches independently of maxAsyncOutcomes', async () => {
-  let active = 0;
-  let maxObservedActive = 0;
-  const totalToQueue = 40;
-
-  const f = await createFixture(
-    async (_req, res) => {
-      active += 1;
-      maxObservedActive = Math.max(maxObservedActive, active);
-      await new Promise<void>((resolve) => setTimeout(resolve, 20));
-      active -= 1;
-      res.writeHead(202, { 'Content-Type': 'application/json' });
-      res.end(ACCEPTED_BODY);
+test('recordOutcomeAsync runs exactly 16 concurrent deliveries and leaves the rest queued', async () => {
+  const stats = { active: 0, calls: 0 };
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const client = new ArgusClient(
+    {
+      baseUrl: 'https://api.panoptid.online',
+      apiKey: TEST_API_KEY,
+      hmacSecret: 'argus-example-hmac-secret-change-me',
+      eventsTimeoutMs: 10_000,
     },
-    { maxAsyncOutcomes: 48 },
+    {
+      logger: {},
+      fetch: async () => {
+        stats.calls += 1;
+        stats.active += 1;
+        await gate;
+        stats.active -= 1;
+        return new Response(ACCEPTED_BODY, { status: 202 });
+      },
+    },
   );
-
-  try {
-    for (let i = 0; i < totalToQueue; i += 1) {
-      assert.equal(
-        f.client.recordOutcomeAsync({ decisionId: TEST_DECISION_ID, type: OutcomeTypes.OtpVerify }),
-        true,
-      );
-    }
-
-    assert.equal(await f.client.shutdown(5_000), true);
-    assert.equal(f.server.count, totalToQueue);
-    assert.equal(f.client.droppedOutcomes, 0);
-    assert.ok(maxObservedActive <= 16, `expected <= 16 concurrent fetches, observed ${maxObservedActive}`);
-    assert.equal(maxObservedActive, 16, `expected concurrency pool to saturate at 16, observed ${maxObservedActive}`);
-  } finally {
-    await f.close();
+  for (let i = 0; i < 40; i += 1) {
+    assert.equal(
+      client.recordOutcomeAsync({ decisionId: TEST_DECISION_ID, type: OutcomeTypes.OtpVerify }),
+      true,
+    );
   }
+  await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  assert.equal(stats.active, 16);
+  release();
+  assert.equal(await client.shutdown(5_000), true);
+  assert.equal(stats.calls, 40);
+  assert.equal(client.droppedOutcomes, 0);
 });
 
 test('timed-out shutdown(timeoutMs) unrefs pending retry timers so child process exits without waiting', async () => {

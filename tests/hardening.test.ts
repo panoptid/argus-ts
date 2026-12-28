@@ -7,6 +7,7 @@ import { createArgusPreHandler } from '../src/adapters/fastify.js';
 import { runDoctorCli } from '../src/cli/doctor.js';
 import { ArgusClient, ArgusError, OutcomeTypes, REDACTED, Reasons, type BreakerStore } from '../src/index.js';
 import {
+  ACCEPTED_BODY,
   ALLOW_BODY,
   FakeClock,
   LogCollector,
@@ -306,4 +307,81 @@ test('ArgusError constructor redacts problem directly, preserves safe uppercase 
   assert.equal(canceled.failOpenReason, Reasons.Canceled);
   assert.equal(logs.count('warn', 'ended by the caller signal'), 1);
   assert.equal(logs.count('debug', 'ended by the caller signal'), 0);
+});
+
+function gatedOutcomeClient(): { client: ArgusClient; stats: { active: number; calls: number }; release: () => void } {
+  const stats = { active: 0, calls: 0 };
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const client = new ArgusClient(
+    { ...CONFIG, eventsTimeoutMs: 10_000 },
+    {
+      logger: {},
+      fetch: async () => {
+        stats.calls += 1;
+        stats.active += 1;
+        await gate;
+        stats.active -= 1;
+        return new Response(ACCEPTED_BODY, { status: 202 });
+      },
+    },
+  );
+  for (let i = 0; i < 40; i += 1) {
+    assert.equal(client.recordOutcomeAsync({ decisionId: TEST_DECISION_ID, type: OutcomeTypes.OtpVerify }), true);
+  }
+  return { client, stats, release };
+}
+
+test('a timed-out shutdown() keeps the queue while another shutdown() is still waiting for it', async () => {
+  const { client, stats, release } = gatedOutcomeClient();
+  const patient = client.shutdown();
+  assert.equal(await client.shutdown(10), false);
+  assert.equal(client.droppedOutcomes, 0);
+  release();
+  assert.equal(await patient, true);
+  assert.equal(stats.calls, 40);
+});
+
+test('outcomes dropped by a timed-out shutdown() no longer count as pending', async () => {
+  const { client, stats, release } = gatedOutcomeClient();
+  assert.equal(await client.shutdown(10), false);
+  assert.equal(client.droppedOutcomes, 24);
+  release();
+  assert.equal(await client.shutdown(2_000), true);
+  assert.equal(stats.calls, 16);
+});
+
+test('hostile store errors, free-form error codes and doctor network failures stay safe', async () => {
+  const hostile = throwingGetter();
+  const breakerStore: BreakerStore = {
+    load: async () => {
+      throw hostile;
+    },
+    addFailure: async () => 1,
+    clearFailures: async () => {},
+    open: async () => {},
+  };
+  const allow = new ArgusClient(CONFIG, { logger: {}, breakerStore, fetch: async () => new Response(ALLOW_BODY) });
+  assert.equal((await allow.evaluateOtpSend({ ip: TEST_IP })).failOpen, false);
+
+  const failing = new ArgusClient(CONFIG, {
+    logger: {},
+    fetch: async () => {
+      throw Object.assign(new Error('x'), { code: 'user@example.com' });
+    },
+  });
+  const { error } = await failing.evaluateOtpSend({ ip: TEST_IP });
+  assert.equal((error?.cause as { code?: string } | undefined)?.code, undefined);
+
+  let out = '';
+  await runDoctorCli(['--json', '--base-url', 'http://127.0.0.1:1/arg_live_0123456789'], {
+    env: {},
+    stdout: (s) => {
+      out += s;
+    },
+  });
+  assert.match(out, /No usable answer from/);
+  assert.equal(out.includes('arg_live_0123456789'), false);
 });

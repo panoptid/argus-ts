@@ -1340,7 +1340,11 @@ export class ArgusClient {
    * Stops accepting new asynchronous outcome reports and waits for in-flight reports
    * to complete, up to `timeoutMs` (or indefinitely when omitted).
    *
-   * Returns `true` if all in-flight outcomes drained cleanly, `false` if the wait timed out.
+   * Returns `true` if all remaining outcomes drained before the deadline, `false` if
+   * the wait timed out. When a timed-out `shutdown(timeoutMs)` is the only active drain,
+   * undelivered queued items are discarded (counted in {@link droppedOutcomes}) and
+   * pending retry timers are unref'd so the process can exit cleanly; a subsequent
+   * `shutdown()` returns `true` once already-started HTTP requests finish.
    */
   async shutdown(timeoutMs?: number): Promise<boolean> {
     this.#closing = true;
