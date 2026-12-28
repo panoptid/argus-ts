@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   assessClockSkew,
+  DOCTOR_JSON_SCHEMA_VERSION,
+  DOCTOR_SDK_NAME,
   percentile,
   PROBE_PATH,
   recommendTimeouts,
   runDoctorCli,
-  type DoctorReport,
+  type DoctorJsonReport,
 } from '../src/cli/doctor.js';
 import { VERSION } from '../src/index.js';
 import { StubServer, TEST_API_KEY } from './helpers.js';
@@ -14,6 +16,7 @@ import { StubServer, TEST_API_KEY } from './helpers.js';
 async function execCli(
   argv: readonly string[],
   env: Record<string, string | undefined> = {},
+  extra: { probeTimeoutMs?: number } = {},
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   let stdout = '';
   let stderr = '';
@@ -26,21 +29,27 @@ async function execCli(
       stderr += chunk;
     },
     samplePauseMs: 0,
+    ...(extra.probeTimeoutMs !== undefined ? { probeTimeoutMs: extra.probeTimeoutMs } : {}),
   });
   return { code, stdout, stderr };
 }
 
-test('argus-doctor --no-network --json passes local checks and outputs valid JSON', async () => {
+test('argus-doctor --no-network --json passes local checks and outputs canonical schema v2 JSON', async () => {
   const secret = 's3'.repeat(32);
   const { code, stdout, stderr } = await execCli(['--no-network', '--json'], {
     ARGUS_HMAC_SECRET: secret,
   });
 
   assert.equal(code, 0, stderr);
-  const report = JSON.parse(stdout) as DoctorReport;
+  const report = JSON.parse(stdout) as DoctorJsonReport;
+  assert.deepEqual(Object.keys(report).sort(), ['base_url', 'checks', 'ok', 'schema_version', 'sdk', 'version']);
+  assert.equal(report.schema_version, DOCTOR_JSON_SCHEMA_VERSION);
+  assert.equal(report.sdk, DOCTOR_SDK_NAME);
   assert.equal(report.ok, true);
   assert.equal(report.version, VERSION);
-  assert.equal(report.baseUrl, 'https://api.panoptid.online');
+  assert.equal(report.base_url, 'https://api.panoptid.online');
+  assert.equal('latency_ms' in report, false);
+  assert.equal('recommended_timeouts_ms' in report, false);
   assert.equal(stdout.includes(secret), false);
 
   const ids = new Map(report.checks.map((c) => [c.id, c]));
@@ -95,6 +104,37 @@ test('argus-doctor verifies healthy endpoint, latency, API key, org sanitization
     assert.equal(stdout.includes(TEST_API_KEY), false);
     assert.equal(stdout.includes('\u001b'), false);
     assert.equal(stdout.includes('\u202e'), false);
+
+    // Also verify canonical schema v2 JSON with mocked network measurements.
+    const jsonRes = await execCli(
+      ['--base-url', url, '--samples', '3', '--json'],
+      { ARGUS_API_KEY: TEST_API_KEY, ARGUS_HMAC_SECRET: 'k'.repeat(64) },
+    );
+    assert.equal(jsonRes.code, 0, jsonRes.stdout);
+    const jsonReport = JSON.parse(jsonRes.stdout) as DoctorJsonReport;
+    assert.deepEqual(
+      Object.keys(jsonReport).sort(),
+      ['base_url', 'checks', 'latency_ms', 'ok', 'recommended_timeouts_ms', 'schema_version', 'sdk', 'version'],
+    );
+    assert.equal(jsonReport.schema_version, 2);
+    assert.equal(jsonReport.sdk, 'argus-ts');
+    assert.equal(jsonReport.version, VERSION);
+    assert.equal(jsonReport.base_url, url);
+    assert.equal(jsonReport.ok, true);
+    assert.deepEqual(
+      Object.keys(jsonReport.latency_ms ?? {}).sort(),
+      ['cold_connect_p95', 'cold_total_p95', 'keep_alive_p95'],
+    );
+    assert.deepEqual(
+      Object.keys(jsonReport.recommended_timeouts_ms ?? {}).sort(),
+      ['connect_timeout', 'eval_timeout', 'events_timeout'],
+    );
+    assert.equal(typeof jsonReport.latency_ms?.cold_connect_p95, 'number');
+    assert.equal(typeof jsonReport.latency_ms?.cold_total_p95, 'number');
+    assert.equal(typeof jsonReport.latency_ms?.keep_alive_p95, 'number');
+    assert.equal(typeof jsonReport.recommended_timeouts_ms?.connect_timeout, 'number');
+    assert.equal(typeof jsonReport.recommended_timeouts_ms?.eval_timeout, 'number');
+    assert.equal(typeof jsonReport.recommended_timeouts_ms?.events_timeout, 'number');
   } finally {
     await server.close();
   }
@@ -109,9 +149,11 @@ test('argus-doctor reports wrong key, clock skew >5m, 404, redirect, and redacts
   assert.equal(badUrlRes.code, 1);
   assert.equal(badUrlRes.stdout.includes('hunter2'), false);
   assert.equal(badUrlRes.stdout.includes('secret=xyz'), false);
-  const badReport = JSON.parse(badUrlRes.stdout) as DoctorReport;
+  const badReport = JSON.parse(badUrlRes.stdout) as DoctorJsonReport;
+  assert.equal(badReport.schema_version, 2);
+  assert.equal(badReport.sdk, 'argus-ts');
   assert.equal(badReport.ok, false);
-  assert.ok(badReport.baseUrl.includes('[REDACTED]'));
+  assert.ok(badReport.base_url.includes('[REDACTED]'));
 
   // Clock skewed by 10 minutes + wrong key.
   const skewedServer = new StubServer((_req, res) => {
@@ -128,13 +170,104 @@ test('argus-doctor reports wrong key, clock skew >5m, 404, redirect, and redacts
     );
     assert.equal(res.code, 1);
     assert.equal(res.stdout.includes('wrong-key-value'), false);
-    const rep = JSON.parse(res.stdout) as DoctorReport;
+    const rep = JSON.parse(res.stdout) as DoctorJsonReport;
+    assert.equal(rep.schema_version, 2);
+    assert.equal(rep.sdk, 'argus-ts');
     const byId = new Map(rep.checks.map((c) => [c.id, c]));
     assert.equal(byId.get('api-key')?.status, 'fail');
     assert.equal(byId.get('clock')?.status, 'fail');
   } finally {
     await skewedServer.close();
   }
+});
+
+test('argus-doctor handles spaced apiKey cleanly in --json, enforces total probe deadline, and sanitizes CLI stderr', async () => {
+  // 1. Spaced apiKey must never crash with uncaught InvalidConfigError (both --no-network and networked).
+  const spacedOffline = await execCli(
+    ['--no-network', '--json'],
+    { ARGUS_API_KEY: 'arg_live bad key' },
+  );
+  assert.equal(spacedOffline.code, 1);
+  assert.equal(spacedOffline.stdout.includes('arg_live bad key'), false);
+  const offlineReport = JSON.parse(spacedOffline.stdout) as DoctorJsonReport;
+  assert.equal(offlineReport.ok, false);
+  assert.equal(offlineReport.checks.find((c) => c.id === 'config')?.status, 'fail');
+
+  const okServer = new StubServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', Date: new Date().toUTCString() });
+    res.end(JSON.stringify({ ip: '8.8.8.8', degraded_signals: [] }));
+  });
+  const okUrl = await okServer.start();
+  try {
+    const spacedOnline = await execCli(
+      ['--base-url', okUrl, '--samples', '3', '--json'],
+      { ARGUS_API_KEY: 'my spaced secret key' },
+    );
+    assert.equal(spacedOnline.code, 1);
+    assert.equal(spacedOnline.stdout.includes('my spaced secret key'), false);
+    const onlineReport = JSON.parse(spacedOnline.stdout) as DoctorJsonReport;
+    assert.equal(onlineReport.schema_version, 2);
+    assert.equal(onlineReport.ok, false);
+    const configChecks = onlineReport.checks.filter((c) => c.id === 'config');
+    assert.equal(configChecks.length, 1);
+    assert.equal(configChecks[0]?.status, 'fail');
+  } finally {
+    await okServer.close();
+  }
+
+  // 2. Trickle server sending 1 byte every 25ms must fail via total probe deadline (not hang forever on idle timeout).
+  const intervals = new Set<ReturnType<typeof setInterval>>();
+  const trickleServer = new StubServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.write('{');
+    const iv = setInterval(() => {
+      if (res.destroyed || res.writableEnded) {
+        clearInterval(iv);
+        intervals.delete(iv);
+        return;
+      }
+      res.write(' ');
+    }, 25);
+    intervals.add(iv);
+    res.on('close', () => {
+      clearInterval(iv);
+      intervals.delete(iv);
+    });
+  });
+  const trickleUrl = await trickleServer.start();
+  try {
+    const started = Date.now();
+    const trickleRes = await execCli(
+      ['--base-url', trickleUrl, '--samples', '3', '--json'],
+      {},
+      { probeTimeoutMs: 120 },
+    );
+    const elapsed = Date.now() - started;
+    assert.equal(trickleRes.code, 1);
+    assert.ok(elapsed < 2_500, `trickle probe exceeded total deadline guard (${elapsed}ms)`);
+    const trickleReport = JSON.parse(trickleRes.stdout) as DoctorJsonReport;
+    const netCheck = trickleReport.checks.find((c) => c.id === 'network');
+    assert.equal(netCheck?.status, 'fail');
+    assert.match(netCheck?.message ?? '', /deadline exceeded/i);
+  } finally {
+    for (const iv of intervals) {
+      clearInterval(iv);
+    }
+    await trickleServer.close();
+  }
+
+  // 3. CLI stderr sanitization: --samples invalid value & unexpected flag=secret value.
+  const badSamples = await execCli(['--samples', 'bad\u001b[31m\u202Earg_live_0123456789']);
+  assert.equal(badSamples.code, 2);
+  assert.equal(badSamples.stderr.includes('\u001b'), false);
+  assert.equal(badSamples.stderr.includes('\u202E'), false);
+  assert.equal(badSamples.stderr.includes('arg_live_0123456789'), false);
+
+  const secretFlag = await execCli(['--unknown-flag\u001b[31m\u202E=super_secret_value_123']);
+  assert.equal(secretFlag.code, 2);
+  assert.equal(secretFlag.stderr.includes('super_secret_value_123'), false);
+  assert.equal(secretFlag.stderr.includes('\u001b'), false);
+  assert.equal(secretFlag.stderr.includes('\u202E'), false);
 });
 
 test('argus-doctor CLI flags --version, --help, and usage errors return expected exit codes', async () => {

@@ -1,6 +1,23 @@
 import type { ArgusClient } from '../client.js';
+import { redactErrorCause } from '../errors.js';
 import { parseCanonicalIp } from '../ip.js';
+import { RateLimiter, type ArgusLogger } from '../redact.js';
 import { EventTypes, type Decision, type EvaluateInput, type EventType, type OutcomeInput } from '../types.js';
+import { getClientRedactor, logAdapterError } from './_internal.js';
+
+const outcomeErrorLoggers = new WeakMap<object, RateLimiter>();
+
+function getOutcomeErrorLimiter(client: ArgusClient): RateLimiter {
+  if (client && typeof client === 'object') {
+    let limiter = outcomeErrorLoggers.get(client);
+    if (!limiter) {
+      limiter = new RateLimiter();
+      outcomeErrorLoggers.set(client, limiter);
+    }
+    return limiter;
+  }
+  return new RateLimiter();
+}
 
 /**
  * Minimal structural subset of an Express `Request`.
@@ -84,6 +101,10 @@ export interface ExpressArgusMiddlewareOptions<
   readonly extractInput: (req: TReq) => EvaluateInput | Promise<EvaluateInput>;
   /** Key in `res.locals` where the `Decision` is stored. Default: `'argusDecision'`. */
   readonly localsKey?: string;
+  /** Optional logger for rate-limited redacted errors when `extractInput` or handlers fail. Falls back to the client's logger. */
+  readonly logger?: ArgusLogger;
+  /** Optional hook invoked with a redacted error when `extractInput` throws (middleware still fails open). */
+  readonly onExtractError?: (error: Error, req: TReq) => Promise<void> | void;
   /** Custom handler when `decision.isBlocked()`. Default: HTTP 429 JSON `{ error: 'Too many requests' }`. */
   readonly onBlock?: (req: TReq, res: TRes, decision: Decision) => Promise<void> | void;
   /** Optional handler when `decision.isChallenged()`. When omitted, calls `next()` with decision in `res.locals`. */
@@ -99,16 +120,65 @@ export function createArgusMiddleware<
 >(client: ArgusClient, options: ExpressArgusMiddlewareOptions<TReq, TRes>): ExpressMiddleware<TReq, TRes> {
   const eventType = options.eventType ?? EventTypes.OtpSend;
   const localsKey = options.localsKey ?? 'argusDecision';
+  const redactor = getClientRedactor(client);
+  const extractErrorLog = new RateLimiter();
+  const nextErrorLog = new RateLimiter();
+  const handlerErrorLog = new RateLimiter();
 
   return (req: TReq, res: TRes, next: ExpressNextFunction): void => {
+    let nextCalled = false;
+    const safeNext: ExpressNextFunction = (...args: [err?: unknown]): void => {
+      if (nextCalled) {
+        return;
+      }
+      nextCalled = true;
+      try {
+        if (args.length > 0) {
+          next(args[0]);
+        } else {
+          next();
+        }
+      } catch (nextErr) {
+        const safeErr = redactErrorCause(nextErr, redactor) ?? new Error('next() threw');
+        logAdapterError(client, options.logger, redactor, nextErrorLog, 'argus: Express next() threw synchronously', {
+          adapter: 'express',
+          type: safeErr.name,
+          error: safeErr.message,
+        });
+      }
+    };
+
     void (async () => {
       let decision: Decision;
       try {
         const input = await options.extractInput(req);
         decision = await client.evaluate(eventType, input);
-      } catch {
+      } catch (err) {
         // Fail open: an unexpected error in input extraction never blocks user traffic.
-        next();
+        const safeErr = redactErrorCause(err, redactor) ?? new Error('extractInput failed');
+        logAdapterError(
+          client,
+          options.logger,
+          redactor,
+          extractErrorLog,
+          'argus: extractInput threw an error, failing open',
+          {
+            adapter: 'express',
+            type: safeErr.name,
+            error: safeErr.message,
+          },
+        );
+        if (options.onExtractError) {
+          try {
+            const hookResult = options.onExtractError(safeErr, req);
+            if (hookResult && typeof (hookResult as PromiseLike<unknown>).then === 'function') {
+              Promise.resolve(hookResult).catch(() => {});
+            }
+          } catch {
+            // Never let onExtractError break fail-open handling.
+          }
+        }
+        safeNext();
         return;
       }
 
@@ -124,16 +194,32 @@ export function createArgusMiddleware<
           return;
         }
         if (decision.isChallenged() && options.onChallenge) {
-          await options.onChallenge(req, res, next, decision);
+          await options.onChallenge(req, res, safeNext, decision);
           return;
         }
       } catch (err) {
+        if (nextCalled) {
+          const safeErr = redactErrorCause(err, redactor) ?? new Error('Argus decision handler failed');
+          logAdapterError(
+            client,
+            options.logger,
+            redactor,
+            handlerErrorLog,
+            'argus: Express decision handler threw after next() was already called',
+            {
+              adapter: 'express',
+              type: safeErr.name,
+              error: safeErr.message,
+            },
+          );
+          return;
+        }
         // Never fail open once a verdict has been received; pass to Express error handling.
-        next(err || new Error('Argus decision handler failed'));
+        safeNext(err || new Error('Argus decision handler failed'));
         return;
       }
 
-      next();
+      safeNext();
     })();
   };
 }
@@ -146,21 +232,34 @@ export function recordOutcomeOnFinish(
   res: ExpressResponseLike,
   getOutcome: () => OutcomeInput | undefined,
 ): void {
-  if (typeof res.once !== 'function') {
-    const outcome = getOutcome();
-    if (outcome) {
-      client.recordOutcomeAsync(outcome);
-    }
-    return;
-  }
-  res.once('finish', () => {
+  const redactor = getClientRedactor(client);
+  const outcomeErrorLog = getOutcomeErrorLimiter(client);
+  const submit = (): void => {
     try {
       const outcome = getOutcome();
       if (outcome) {
         client.recordOutcomeAsync(outcome);
       }
-    } catch {
-      // Never throw inside response finish listeners.
+    } catch (err) {
+      const safeErr = redactErrorCause(err, redactor) ?? new Error('getOutcome failed');
+      logAdapterError(
+        client,
+        undefined,
+        redactor,
+        outcomeErrorLog,
+        'argus: getOutcome threw an error, outcome skipped',
+        {
+          adapter: 'express',
+          type: safeErr.name,
+          error: safeErr.message,
+        },
+      );
     }
-  });
+  };
+
+  if (typeof res.once !== 'function') {
+    submit();
+    return;
+  }
+  res.once('finish', submit);
 }

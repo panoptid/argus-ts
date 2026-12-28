@@ -124,10 +124,14 @@ argus.recordOutcomeAsync({
 ```
 
 `recordOutcomeAsync` returns immediately (`boolean` indicating whether it was queued).
-A report that fails with a transport error is retried once after 250 ms while the `events`
-circuit breaker is closed; Argus deduplicates it. Reports that are lost anyway are logged
-at `warn` level (rate-limited to once every 10 seconds) and counted in
-`argus.droppedOutcomes`. Drain in-flight reports before exiting:
+Pending reports are bounded by `maxAsyncOutcomes` (default `256`) and delivered with up to
+16 concurrent HTTP requests. A report that fails with a transport error is retried once
+after 250 ms while the `events` circuit breaker is closed; Argus deduplicates it. Reports
+that are lost anyway are logged at `warn` level (rate-limited to once every 10 seconds)
+and counted in `argus.droppedOutcomes`. Drain in-flight reports before exiting (if
+`shutdown(timeoutMs)` times out with no other active drain, remaining queued reports are
+discarded into `droppedOutcomes` and retry timers are unref'd so the process can exit
+promptly):
 
 ```ts
 process.once('SIGTERM', async () => {
@@ -252,7 +256,11 @@ try {
 
 ## Framework adapters (Express, Fastify, NestJS)
 
-All adapters are zero-dependency subpath exports with structural types.
+All adapters are zero-dependency subpath exports with structural types. Both
+`createArgusMiddleware` (Express) and `createArgusPreHandler` (Fastify) also accept
+optional `logger` and `onExtractError` options to observe redacted `extractInput`
+failures while preserving fail-open behavior (rate-limited `error`-level diagnostics fall
+back to the client logger by default).
 
 > **Proxy header trust (`trustedHeader`):** `extractExpressClientIp` and
 > `extractFastifyClientIp` accept an optional `trustedHeader` **strictly for single-value
@@ -388,7 +396,7 @@ config object from `ARGUS_*` environment variables via `configFromEnv()`.
 | `breakerMisconfigurationThreshold` | `2` | Consecutive 401/403/404 responses that open a route breaker |
 | `breakerMaxRetryAfterMs` | `30000` | Cap on HTTP 429 `Retry-After` pause (`1000..300000`) |
 | `idempotencyKeyPrefix` | `''` | Prefix for `Idempotency-Key` (`^[A-Za-z0-9._:-]{0,64}$`) |
-| `maxAsyncOutcomes` | `256` | Bounded in-flight queue for `recordOutcomeAsync` |
+| `maxAsyncOutcomes` | `256` | Bounded queue for `recordOutcomeAsync` (up to 16 concurrent HTTP deliveries) |
 | `disabled` | `false` | Fail open immediately without network access or credential validation |
 
 Second-argument `ArgusClientOptions`:
@@ -510,9 +518,13 @@ npx argus-doctor --no-network --json
 | `--api-key <key>` | `ARGUS_API_KEY` | API key (prefer environment variable) |
 | `--samples <n>` | | Measured requests per connection mode (`3..100`, default `20`) |
 | `--no-network` | | Run local runtime, HMAC vector, and config checks only |
-| `--json` | | Print structured JSON report |
+| `--json` | | Print structured JSON report (canonical cross-SDK schema v2) |
 | `--version` | | Print version and exit |
 | `--help`, `-h` | | Print usage and exit |
+
+`--json` emits the canonical cross-SDK schema v2 (`schema_version: 2`, `sdk: "argus-ts"`,
+`version`, `base_url`, `ok`, `checks`, plus `latency_ms` and `recommended_timeouts_ms`
+when network checks run).
 
 Exit codes: `0` OK, `1` one or more checks failed, `2` CLI usage error.
 

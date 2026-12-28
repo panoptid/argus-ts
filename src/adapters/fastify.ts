@@ -1,6 +1,9 @@
 import type { ArgusClient } from '../client.js';
+import { redactErrorCause } from '../errors.js';
 import { parseCanonicalIp } from '../ip.js';
+import { RateLimiter, type ArgusLogger } from '../redact.js';
 import { EventTypes, type Decision, type EvaluateInput, type EventType } from '../types.js';
+import { getClientRedactor, logAdapterError } from './_internal.js';
 
 /**
  * Minimal structural subset of a Fastify `FastifyRequest`.
@@ -85,6 +88,10 @@ export interface FastifyArgusPreHandlerOptions<
   readonly eventType?: EventType;
   /** Extracts evaluation input from the incoming request. */
   readonly extractInput: (request: TReq) => EvaluateInput | Promise<EvaluateInput>;
+  /** Optional logger for rate-limited redacted errors when `extractInput` throws. Falls back to the client's logger. */
+  readonly logger?: ArgusLogger;
+  /** Optional hook invoked with a redacted error when `extractInput` throws (hook still fails open). */
+  readonly onExtractError?: (error: Error, request: TReq) => Promise<void> | void;
   /** Custom handler when `decision.isBlocked()`. Default: HTTP 429 `{ error: 'Too many requests' }`. */
   readonly onBlock?: (request: TReq, reply: TReply, decision: Decision) => Promise<void> | void;
   /** Optional handler when `decision.isChallenged()`. */
@@ -100,14 +107,39 @@ export function createArgusPreHandler<
   TReply extends FastifyReplyLike = FastifyReplyLike,
 >(client: ArgusClient, options: FastifyArgusPreHandlerOptions<TReq, TReply>): FastifyPreHandler<TReq, TReply> {
   const eventType = options.eventType ?? EventTypes.OtpSend;
+  const redactor = getClientRedactor(client);
+  const extractErrorLog = new RateLimiter();
 
   return async (request: TReq, reply: TReply): Promise<void> => {
     let decision: Decision;
     try {
       const input = await options.extractInput(request);
       decision = await client.evaluate(eventType, input);
-    } catch {
+    } catch (err) {
       // Fail open: an unexpected error in input extraction never blocks user traffic.
+      const safeErr = redactErrorCause(err, redactor) ?? new Error('extractInput failed');
+      logAdapterError(
+        client,
+        options.logger,
+        redactor,
+        extractErrorLog,
+        'argus: extractInput threw an error, failing open',
+        {
+          adapter: 'fastify',
+          type: safeErr.name,
+          error: safeErr.message,
+        },
+      );
+      if (options.onExtractError) {
+        try {
+          const hookResult = options.onExtractError(safeErr, request);
+          if (hookResult && typeof (hookResult as PromiseLike<unknown>).then === 'function') {
+            Promise.resolve(hookResult).catch(() => {});
+          }
+        } catch {
+          // Never let onExtractError break fail-open handling.
+        }
+      }
       return;
     }
 

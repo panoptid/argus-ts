@@ -13,6 +13,9 @@ const LONG_DIGITS_PATTERN = /(?<![0-9A-Za-z-])\+?[0-9]{8,}(?![0-9A-Za-z])/g;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F]/g;
 // eslint-disable-next-line no-control-regex
+const URL_CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F-\u009F]/g;
+const URL_BIDI_AND_FORMAT_PATTERN = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\p{Cf}]/gu;
+// eslint-disable-next-line no-control-regex
 const TERMINAL_UNSAFE_PATTERN = /[\u0000-\u001F\u007F-\u009F\uFFFD\p{Cf}]/gu;
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -60,7 +63,13 @@ export function createRedactor(secrets: readonly string[] = [], maxLength = MAX_
   ).sort((a, b) => b.length - a.length);
 
   return (input: string): string => {
-    let text = input;
+    // Callers pass `err.message` / `err.name`, which JavaScript does not guarantee to be strings.
+    let text: string;
+    try {
+      text = typeof input === 'string' ? input : String(input);
+    } catch {
+      return '[unserializable]';
+    }
     for (const secret of uniqueSecrets) {
       if (text.includes(secret)) {
         text = text.split(secret).join(REDACTED);
@@ -76,15 +85,18 @@ export function createRedactor(secrets: readonly string[] = [], maxLength = MAX_
 
 /**
  * Makes a rejected or user-supplied URL safe to display by redacting credentials
- * (`user:pass@`), query strings, and fragments, percent-encoding control chars,
- * and bounding length to 200 characters.
+ * (`user:pass@`), query strings, fragments, and `arg_*` tokens, percent-encoding
+ * C0/C1 control chars, stripping Unicode Bidi/format controls, and bounding length
+ * to 200 characters.
  */
 export function redactUrl(raw: string): string {
-  let url = raw.replace(CONTROL_CHARS_PATTERN, (ch) => {
+  let url = raw.replace(URL_BIDI_AND_FORMAT_PATTERN, '');
+  url = url.replace(URL_CONTROL_CHARS_PATTERN, (ch) => {
     return `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`;
   });
   url = url.replace(/^((?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/)?[^/?#]*@/, '$1[REDACTED]@');
   url = url.replace(/[?#][\s\S]*$/, '?[REDACTED]');
+  url = url.replace(ARGUS_TOKEN_PATTERN, REDACTED);
   return truncateClean(url, MAX_URL_CHARS);
 }
 

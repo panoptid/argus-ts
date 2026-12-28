@@ -262,3 +262,136 @@ test('await client.shutdown() without timeout drains active 250ms retry pause in
   assert.notEqual(stdout.trim(), '', 'process exited early while awaiting shutdown() during retry pause');
   assert.deepEqual(JSON.parse(stdout), { drained: true, calls: 2, afterShutdown: true });
 });
+
+test('recordOutcomeAsync rejects blank/invalid decisionId synchronously without consuming queue slots', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  const f = await createFixture(
+    async (_req, res) => {
+      await gate;
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(ACCEPTED_BODY);
+    },
+    { maxAsyncOutcomes: 2 },
+  );
+
+  try {
+    // Burst of blank and invalid UUIDv7 calls must never consume queue slots or drop valid outcomes.
+    for (let i = 0; i < 20; i += 1) {
+      assert.equal(f.client.recordOutcomeAsync({ decisionId: '', type: OutcomeTypes.OtpVerify }), false);
+      assert.equal(f.client.recordOutcomeAsync({ decisionId: '   ', type: OutcomeTypes.OtpVerify }), false);
+      assert.equal(
+        f.client.recordOutcomeAsync({
+          decisionId: '9b2f1c3e-5a7d-4e8f-9a1b-2c3d4e5f6a7b', // UUIDv4, not v7
+          type: OutcomeTypes.OtpVerify,
+        }),
+        false,
+      );
+    }
+    assert.equal(f.client.droppedOutcomes, 0);
+    assert.equal(f.server.count, 0);
+
+    // Queue slots are still completely available for valid outcomes.
+    assert.equal(f.client.recordOutcomeAsync({ decisionId: TEST_DECISION_ID, type: OutcomeTypes.OtpVerify }), true);
+    assert.equal(f.client.recordOutcomeAsync({ decisionId: TEST_DECISION_ID, type: OutcomeTypes.OtpVerify }), true);
+    assert.equal(f.client.recordOutcomeAsync({ decisionId: TEST_DECISION_ID, type: OutcomeTypes.OtpVerify }), false);
+    assert.equal(f.client.droppedOutcomes, 1);
+
+    release();
+    assert.equal(await f.client.shutdown(2_000), true);
+    assert.equal(f.server.count, 2);
+  } finally {
+    await f.close();
+  }
+});
+
+test('recordOutcomeAsync runs exactly 16 concurrent deliveries and leaves the rest queued', async () => {
+  const stats = { active: 0, calls: 0 };
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const client = new ArgusClient(
+    {
+      baseUrl: 'https://api.panoptid.online',
+      apiKey: TEST_API_KEY,
+      hmacSecret: 'argus-example-hmac-secret-change-me',
+      eventsTimeoutMs: 10_000,
+    },
+    {
+      logger: {},
+      fetch: async () => {
+        stats.calls += 1;
+        stats.active += 1;
+        await gate;
+        stats.active -= 1;
+        return new Response(ACCEPTED_BODY, { status: 202 });
+      },
+    },
+  );
+  for (let i = 0; i < 40; i += 1) {
+    assert.equal(
+      client.recordOutcomeAsync({ decisionId: TEST_DECISION_ID, type: OutcomeTypes.OtpVerify }),
+      true,
+    );
+  }
+  await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  assert.equal(stats.active, 16);
+  release();
+  assert.equal(await client.shutdown(5_000), true);
+  assert.equal(stats.calls, 40);
+  assert.equal(client.droppedOutcomes, 0);
+});
+
+test('timed-out shutdown(timeoutMs) unrefs pending retry timers so child process exits without waiting', async () => {
+  const indexUrl = new URL('../src/index.js', import.meta.url).href;
+  const script = `
+    import { ArgusClient, OutcomeTypes } from ${JSON.stringify(indexUrl)};
+    let calls = 0;
+    let markFirstFailed;
+    const firstFailed = new Promise((r) => { markFirstFailed = r; });
+    const client = new ArgusClient(
+      {
+        baseUrl: 'http://127.0.0.1:1',
+        apiKey: ${JSON.stringify(TEST_API_KEY)},
+        hmacSecret: 'argus-example-hmac-secret-change-me',
+        breakerFailureThreshold: 5,
+        eventsTimeoutMs: 2000,
+      },
+      {
+        logger: {},
+        fetch: async () => {
+          calls += 1;
+          if (calls === 1) {
+            markFirstFailed();
+            throw new Error('transient failure');
+          }
+          return new Response(${JSON.stringify(ACCEPTED_BODY)}, {
+            status: 202,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        },
+      },
+    );
+    client.recordOutcomeAsync({ decisionId: ${JSON.stringify(TEST_DECISION_ID)}, type: OutcomeTypes.OtpVerify });
+    await firstFailed;
+    await new Promise((r) => setTimeout(r, 20));
+    const drained = await client.shutdown(20);
+    const afterShutdown = Date.now();
+    process.on('exit', () => {
+      process.stdout.write(JSON.stringify({ drained, calls, prompt: Date.now() - afterShutdown < 150 }));
+    });
+  `;
+
+  const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+    timeout: 10_000,
+  });
+  assert.deepEqual(
+    JSON.parse(stdout),
+    { drained: false, calls: 1, prompt: true },
+    'timed-out shutdown(timeoutMs) must unref retry timers and exit before retry fires',
+  );
+});
