@@ -510,9 +510,13 @@ npx argus-doctor --no-network --json
 | `--api-key <key>` | `ARGUS_API_KEY` | API key (prefer environment variable) |
 | `--samples <n>` | | Measured requests per connection mode (`3..100`, default `20`) |
 | `--no-network` | | Run local runtime, HMAC vector, and config checks only |
-| `--json` | | Print structured JSON report |
+| `--json` | | Print structured JSON report (canonical cross-SDK schema v2) |
 | `--version` | | Print version and exit |
 | `--help`, `-h` | | Print usage and exit |
+
+`--json` emits the canonical cross-SDK schema v2 (`schema_version: 2`, `sdk: "argus-ts"`,
+`version`, `base_url`, `ok`, `checks`, plus `latency_ms` and `recommended_timeouts_ms`
+when network checks run).
 
 Exit codes: `0` OK, `1` one or more checks failed, `2` CLI usage error.
 

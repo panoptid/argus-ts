@@ -164,8 +164,12 @@ test('429 Retry-After honours delta seconds and HTTP-date, capped by breakerMaxR
 
 test('store-read open period is capped at 1 hour to protect against corrupt cache entries', async () => {
   const clock = new FakeClock();
+  let dynamicLoadCalls = 0;
   const corruptStore: BreakerStore = {
-    load: async () => ({ failures: 5, openUntilMs: clock.now() + 24 * 3_600_000 }),
+    load: async () => {
+      dynamicLoadCalls += 1;
+      return { failures: 5, openUntilMs: clock.now() + 24 * 3_600_000 };
+    },
     addFailure: async () => 5,
     clearFailures: async () => {},
     open: async () => {},
@@ -175,31 +179,61 @@ test('store-read open period is capped at 1 hour to protect against corrupt cach
   try {
     // Initially open because store says openUntilMs is in the future.
     assert.equal((await f.client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, Reasons.BreakerOpen);
+    assert.equal(dynamicLoadCalls, 1);
 
-    // Advance by 59m59s: still open.
+    // Advance by 59m59s: still open via cached #local state with zero extra store.load() or warn spam.
     clock.advance(MAX_BREAKER_OPEN_DURATION_MS - 1_000);
-    // Note: load() returns clock.now() + 24h dynamically if we re-evaluate relative to now;
-    // test with a fixed timestamp far in the future instead.
+    assert.equal((await f.client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, Reasons.BreakerOpen);
+    assert.equal(dynamicLoadCalls, 1);
+    assert.equal(f.logs.count('warn', 'circuit breaker is open'), 1);
   } finally {
     await f.close();
   }
 
   const fixedClock = new FakeClock();
   const farFutureMs = fixedClock.now() + 24 * 3_600_000;
+  let fixedLoadCalls = 0;
+  let clearCalls = 0;
   const fixedCorruptStore: BreakerStore = {
-    load: async () => ({ failures: 5, openUntilMs: farFutureMs }),
+    load: async () => {
+      fixedLoadCalls += 1;
+      return { failures: 5, openUntilMs: farFutureMs };
+    },
     addFailure: async () => 5,
-    clearFailures: async () => {},
+    clearFailures: async () => {
+      clearCalls += 1;
+    },
     open: async () => {},
   };
   const f2 = await createFixture(jsonReply(200, ALLOW_BODY), {}, { breakerStore: fixedCorruptStore, clock: fixedClock });
   try {
-    // Open at t=0
+    // Open at t=0: observed once from shared store and cached clamped to t0 + 1h in #local.
     assert.equal((await f2.client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, Reasons.BreakerOpen);
-    // Still open because remote says farFutureMs; cap is applied per read (now + 1h).
-    // Now verify MemoryBreakerStore caps stored openUntilMs at 1h:
+    assert.equal(fixedLoadCalls, 1);
+    assert.equal(f2.logs.count('warn', 'circuit breaker is open'), 1);
+
+    // Subsequent calls during the 1h window hit #local directly without spamming store.load() or warn logs.
+    for (const stepMs of [1_000, 10 * 60_000, 20 * 60_000, 29 * 60_000 + 58_000]) {
+      fixedClock.advance(stepMs);
+      assert.equal((await f2.client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, Reasons.BreakerOpen);
+    }
+    assert.equal(fixedLoadCalls, 1, 'open breaker must short-circuit locally without spamming store.load()');
+    assert.equal(f2.logs.count('warn', 'circuit breaker is open'), 1, 'open breaker must not spam warn logs');
+    assert.equal(f2.server.count, 0);
+
+    // Advancing past 1 hour: breaker probes Argus instead of sliding 1h forward forever, and recovers!
+    fixedClock.advance(1_000);
+    const recovered = await f2.client.evaluateOtpSend({ ip: TEST_IP });
+    assert.equal(recovered.failOpen, false);
+    assert.equal(f2.server.count, 1);
+    assert.equal(fixedLoadCalls, 2);
+    assert.equal(clearCalls, 1);
+    assert.equal(f2.logs.count('info', 'circuit breaker closed'), 1);
+
+    // Verify MemoryBreakerStore also caps stored openUntilMs at 1h:
     const mem = new MemoryBreakerStore(fixedClock);
-    await mem.open('k', { failures: 5, openUntilMs: farFutureMs }, 24 * 3_600_000);
+    const nextFarFuture = fixedClock.now() + 24 * 3_600_000;
+    await mem.open('k', { failures: 5, openUntilMs: nextFarFuture }, 24 * 3_600_000);
     const loaded = await mem.load('k');
     assert.equal(loaded.openUntilMs, fixedClock.now() + MAX_BREAKER_OPEN_DURATION_MS);
     fixedClock.advance(MAX_BREAKER_OPEN_DURATION_MS);
@@ -371,6 +405,74 @@ test('already-aborted caller signal does not consume shared BreakerStore post-co
     const healthy = await f.client.evaluateOtpSend({ ip: TEST_IP });
     assert.equal(healthy.failOpen, false);
     assert.equal(loadCalls, 2);
+  } finally {
+    await f.close();
+  }
+});
+
+test('SharedBreakerStore triggers cooldown on short effectiveWaitMs timeouts (<50ms) and late resolution does not clear it', async () => {
+  let loadCalls = 0;
+  let storeDelayMs = 30;
+  let lateResolveDone!: () => void;
+  const lateResolved = new Promise<void>((resolve) => {
+    lateResolveDone = resolve;
+  });
+
+  const slowStore: BreakerStore = {
+    load: async () => {
+      loadCalls += 1;
+      const delay = storeDelayMs;
+      if (delay > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        if (loadCalls === 1) {
+          lateResolveDone();
+        }
+      }
+      return { failures: 0, openUntilMs: 0 };
+    },
+    addFailure: async () => 1,
+    clearFailures: async () => {},
+    open: async () => {},
+  };
+
+  // evalTimeoutMs = 40 -> storeWaitMs = floor(40 / 4) = 10ms (< 50ms), while store takes 30ms.
+  const f = await createFixture(
+    jsonReply(200, ALLOW_BODY),
+    { evalTimeoutMs: 40, breakerFailureThreshold: 2 },
+    { breakerStore: slowStore },
+  );
+
+  try {
+    const first = await f.client.evaluateOtpSend({ ip: TEST_IP });
+    assert.equal(first.failOpen, false);
+    assert.equal(loadCalls, 1);
+    assert.equal(f.logs.count('warn', 'breaker store failed'), 1);
+
+    // Wait for the 30ms store.load() promise to settle late; this MUST NOT clear cooldown.
+    await lateResolved;
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+    // Subsequent calls during the 5s cooldown must skip the slow store and fall back immediately to #local.
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal((await f.client.evaluateOtpSend({ ip: TEST_IP })).failOpen, false);
+    }
+    assert.equal(loadCalls, 1, 'late 30ms resolution must not clear cooldown triggered by 10ms wait timeout');
+
+    // Local breaker still protects during shared store cooldown.
+    f.server.respond(jsonReply(503, ''));
+    assert.equal((await f.client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, 'http_503');
+    assert.equal((await f.client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, 'http_503');
+    assert.equal((await f.client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, Reasons.BreakerOpen);
+    assert.equal(loadCalls, 1);
+
+    // After cooldown + local breaker open window, a now-fast store recovers cleanly.
+    storeDelayMs = 0;
+    f.server.respond(jsonReply(200, ALLOW_BODY));
+    f.clock.advance(DEFAULT_BREAKER_OPEN_DURATION_MS);
+    const recovered = await f.client.evaluateOtpSend({ ip: TEST_IP });
+    assert.equal(recovered.failOpen, false);
+    assert.ok(loadCalls >= 2);
+    assert.equal(f.logs.count('info', 'breaker store works again'), 1);
   } finally {
     await f.close();
   }

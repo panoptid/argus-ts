@@ -57,11 +57,20 @@ test('dual ESM and CJS builds plus argus-doctor CLI work cleanly after build', a
     assert.ok(Object.keys(mod).length > 0, `CJS adapter ${adapter} exported symbols`);
   }
 
-  // Verify argus-doctor binary runs with --no-network --json.
+  // Verify argus-doctor binary runs with --no-network --json and matches canonical schema v2.
   const { stdout } = await execFileAsync(process.execPath, [doctorBin, '--no-network', '--json']);
-  const report = JSON.parse(stdout) as { ok: boolean; version: string };
+  const report = JSON.parse(stdout) as {
+    schema_version: number;
+    sdk: string;
+    version: string;
+    base_url: string;
+    ok: boolean;
+  };
+  assert.equal(report.schema_version, 2);
+  assert.equal(report.sdk, 'argus-ts');
   assert.equal(report.ok, true);
   assert.equal(report.version, '1.1.0');
+  assert.equal(report.base_url, 'https://api.panoptid.online');
 });
 
 test('cross-module ArgusClient (ESM <-> CJS) is recognized by ArgusService via symbol brand', async () => {

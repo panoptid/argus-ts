@@ -21,10 +21,14 @@ import { sanitizeContext } from './context.js';
 import {
   ArgusError,
   describeProblem,
+  markRedactedCause,
   parseProblem,
   problemHas,
   Reasons,
+  redactErrorCause,
+  redactProblem,
   type ArgusErrorCode,
+  type ArgusErrorInit,
   type Operation,
   type Problem,
   type Reason,
@@ -43,7 +47,7 @@ import {
   safePhonePrefix,
   type PhoneNormalizer,
 } from './phone/index.js';
-import { createRedactor, RateLimiter, SafeLogger } from './redact.js';
+import { createRedactor, RateLimiter, SafeLogger, type LogLevel, type Redactor } from './redact.js';
 import {
   Actions,
   EventTypes,
@@ -84,7 +88,10 @@ import { USER_AGENT, VERSION } from './version.js';
 const MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
 const MAX_TOKEN_BYTES = 128;
 const OUTCOME_RETRY_DELAY_MS = 250;
+const MAX_CONCURRENT_ASYNC_OUTCOMES = 8;
 const ARGUS_CLIENT_BRAND = Symbol.for('PANOPTID_ARGUS_CLIENT_INSTANCE');
+const ARGUS_CLIENT_LOG_SYMBOL = Symbol.for('PANOPTID_ARGUS_CLIENT_LOG');
+const ARGUS_CLIENT_REDACT_SYMBOL = Symbol.for('PANOPTID_ARGUS_CLIENT_REDACT');
 
 const CHANNEL_SLUG_PATTERN = /^[a-z][a-z0-9_-]{1,31}$/;
 const VALID_ATTESTATION_STATUSES = new Set<string>(['pass', 'fail', 'none']);
@@ -576,12 +583,21 @@ class HardTimeoutError extends Error {
 class CallerAbortError extends Error {
   readonly isTimeout: boolean;
 
-  constructor(reason: unknown) {
+  constructor(reason: unknown, redact: Redactor) {
     const isTimeout =
       reason instanceof Error && (reason.name === 'TimeoutError' || reason.name === 'AbortTimeoutError');
-    super(reason instanceof Error ? reason.message : 'request canceled', { cause: reason });
+    const rawMessage = reason instanceof Error ? reason.message : 'request canceled';
+    const safeCause = reason !== undefined ? redactErrorCause(reason, redact) : undefined;
+    super(redact(rawMessage), safeCause !== undefined ? { cause: safeCause } : undefined);
     this.name = 'CallerAbortError';
     this.isTimeout = isTimeout;
+    if (typeof this.stack === 'string') {
+      this.stack = this.stack
+        .split(/\r?\n/)
+        .map((line) => redact(line))
+        .join('\n');
+    }
+    markRedactedCause(this);
   }
 }
 
@@ -589,6 +605,20 @@ class ResponseTooLargeError extends Error {
   constructor() {
     super('response body exceeds 1 MiB limit');
     this.name = 'ResponseTooLargeError';
+  }
+}
+
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new HardTimeoutError();
+}
+
+async function cancelBodySafely(response: Response): Promise<void> {
+  if (response.body && typeof response.body.cancel === 'function') {
+    try {
+      await response.body.cancel();
+    } catch {
+      // Swallow cancellation rejections (e.g., locked, closed, or errored streams).
+    }
   }
 }
 
@@ -609,28 +639,84 @@ function isRedirectRejection(err: unknown): boolean {
   return false;
 }
 
-async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+async function readBoundedText(response: Response, maxBytes: number, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) {
+    await cancelBodySafely(response);
+    throw abortReason(signal);
+  }
+
+  const rawContentLength = response.headers?.get?.('content-length')?.trim();
+  if (rawContentLength && /^[0-9]+$/.test(rawContentLength)) {
+    const declaredBytes = Number(rawContentLength);
+    if (!Number.isNaN(declaredBytes) && declaredBytes > maxBytes) {
+      await cancelBodySafely(response);
+      throw new ResponseTooLargeError();
+    }
+  }
+
   if (response.body && typeof response.body.getReader === 'function') {
+    let completed = false;
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = [];
     let totalBytes = 0;
+
+    let onAbort: (() => void) | undefined;
+    const abortPromise = signal
+      ? new Promise<never>((_, reject) => {
+          if (signal.aborted) {
+            void reader.cancel().catch(() => {});
+            reject(abortReason(signal));
+            return;
+          }
+          onAbort = () => {
+            void reader.cancel().catch(() => {});
+            reject(abortReason(signal));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        })
+      : undefined;
+    abortPromise?.catch(() => {});
+
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        if (signal?.aborted) {
+          throw abortReason(signal);
+        }
+        const readPromise = reader.read();
+        readPromise.catch(() => {});
+        const { done, value } = abortPromise
+          ? await Promise.race([readPromise, abortPromise])
+          : await readPromise;
+        if (signal?.aborted) {
+          throw abortReason(signal);
+        }
         if (done) {
+          completed = true;
           break;
         }
         if (value) {
           totalBytes += value.byteLength;
           if (totalBytes > maxBytes) {
-            await reader.cancel().catch(() => {});
             throw new ResponseTooLargeError();
           }
           chunks.push(value);
         }
       }
     } finally {
-      reader.releaseLock();
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      if (!completed) {
+        await reader.cancel().catch(() => {});
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if lock was already released.
+      }
+      if (!completed) {
+        await cancelBodySafely(response);
+      }
     }
     const merged = new Uint8Array(totalBytes);
     let offset = 0;
@@ -641,11 +727,42 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
     return new TextDecoder('utf-8', { fatal: false }).decode(merged);
   }
 
-  const buffer = await response.arrayBuffer();
-  if (buffer.byteLength > maxBytes) {
-    throw new ResponseTooLargeError();
+  let onAbort: (() => void) | undefined;
+  const abortPromise = signal
+    ? new Promise<never>((_, reject) => {
+        if (signal.aborted) {
+          reject(abortReason(signal));
+          return;
+        }
+        onAbort = () => {
+          reject(abortReason(signal));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      })
+    : undefined;
+  abortPromise?.catch(() => {});
+
+  let completed = false;
+  try {
+    const bufferPromise = response.arrayBuffer();
+    bufferPromise.catch(() => {});
+    const buffer = abortPromise ? await Promise.race([bufferPromise, abortPromise]) : await bufferPromise;
+    if (signal?.aborted) {
+      throw abortReason(signal);
+    }
+    if (buffer.byteLength > maxBytes) {
+      throw new ResponseTooLargeError();
+    }
+    completed = true;
+    return new TextDecoder('utf-8', { fatal: false }).decode(buffer);
+  } finally {
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+    if (!completed) {
+      await cancelBodySafely(response);
+    }
   }
-  return new TextDecoder('utf-8', { fatal: false }).decode(buffer);
 }
 
 interface HttpCall<T> {
@@ -688,6 +805,11 @@ class SafeClock implements Clock {
   }
 }
 
+interface PendingAsyncOutcome {
+  readonly input: OutcomeInput;
+  readonly retried: boolean;
+}
+
 /**
  * Official PanoptID Argus client for Node.js 20+ and Bun.
  *
@@ -698,6 +820,7 @@ export class ArgusClient {
   readonly #cfg: ResolvedConfig;
   readonly #redactedCfg: ResolvedConfig;
   readonly #fetch: FetchLike;
+  readonly #redact: Redactor;
   readonly #logger: SafeLogger;
   readonly #normalizer: PhoneNormalizer;
   readonly #clock: Clock;
@@ -705,9 +828,12 @@ export class ArgusClient {
   readonly #authorize: (headers: Record<string, string>) => void;
   readonly #breakers: Record<BreakerRoute, RouteBreaker>;
 
-  readonly #inFlightAsync = new Set<Promise<void>>();
+  readonly #asyncQueue: PendingAsyncOutcome[] = [];
   readonly #retryTimers = new Set<ReturnType<typeof setTimeout>>();
   readonly #drainWaiters = new Set<() => void>();
+  #activeAsyncWorkers = 0;
+  #pendingAsyncCount = 0;
+  #draining = 0;
   #closing = false;
   #droppedOutcomes = 0;
 
@@ -723,6 +849,7 @@ export class ArgusClient {
     this.#redactedCfg = redactConfig(resolved);
 
     const redactor = createRedactor([resolved.apiKey, resolved.hmacSecret]);
+    this.#redact = redactor;
     this.#logger = new SafeLogger(options.logger, redactor);
     this.#normalizer = options.phoneNormalizer ?? new DefaultPhoneNormalizer();
 
@@ -759,9 +886,23 @@ export class ArgusClient {
       headers.Authorization = authHeader;
     };
 
-    // Attach a cross-realm symbol brand so adapters recognize instances across ESM/CJS boundaries.
+    // Attach cross-realm symbol hooks so adapters recognize instances and log safely across ESM/CJS boundaries.
     Object.defineProperty(this, ARGUS_CLIENT_BRAND, {
       value: true,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    Object.defineProperty(this, ARGUS_CLIENT_LOG_SYMBOL, {
+      value: (level: LogLevel, message: string, context?: Record<string, unknown>): void => {
+        this.#logger.log(level, message, context);
+      },
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    Object.defineProperty(this, ARGUS_CLIENT_REDACT_SYMBOL, {
+      value: (text: string): string => this.#redact(text),
       enumerable: false,
       configurable: false,
       writable: false,
@@ -810,6 +951,10 @@ export class ArgusClient {
     }
   }
 
+  #makeError(init: ArgusErrorInit): ArgusError {
+    return new ArgusError(init, this.#redact);
+  }
+
   /**
    * Asks Argus whether an OTP may be sent (`POST /v1/evaluate`, `otp.send`).
    * Never throws: always fails open (`allow`) on any error.
@@ -834,14 +979,14 @@ export class ArgusClient {
     const op: Operation = 'evaluate';
     if (this.#cfg.disabled) {
       return makeFailOpenDecision(
-        new ArgusError({ op, reason: Reasons.Disabled, code: 'DISABLED', detail: 'client is disabled' }),
+        this.#makeError({ op, reason: Reasons.Disabled, code: 'DISABLED', detail: 'client is disabled' }),
       );
     }
 
     try {
       if (eventType !== EventTypes.OtpSend && eventType !== EventTypes.LoginAttempt) {
         return this.#skipEvaluation(
-          new ArgusError({
+          this.#makeError({
             op,
             reason: Reasons.InvalidEventType,
             code: 'INVALID_EVENT_TYPE',
@@ -853,7 +998,7 @@ export class ArgusClient {
       const ip = parseCanonicalIp(input.ip);
       if (!ip) {
         return this.#skipEvaluation(
-          new ArgusError({
+          this.#makeError({
             op,
             reason: Reasons.InvalidIp,
             code: 'INVALID_IP',
@@ -891,7 +1036,7 @@ export class ArgusClient {
       if (!outcome.value.validVerdict) {
         // Unknown future verdict from an otherwise healthy server: fail open without tripping breaker.
         return this.#skipEvaluation(
-          new ArgusError({
+          this.#makeError({
             op,
             reason: Reasons.InvalidResponse,
             code: 'INVALID_RESPONSE',
@@ -906,7 +1051,7 @@ export class ArgusClient {
         type: err instanceof Error ? err.name : typeof err,
       });
       return makeFailOpenDecision(
-        new ArgusError({
+        this.#makeError({
           op,
           reason: Reasons.InternalError,
           code: 'INTERNAL_ERROR',
@@ -984,7 +1129,7 @@ export class ArgusClient {
     const op: Operation = 'events';
     if (this.#cfg.disabled) {
       return makeSkippedOutcome(
-        new ArgusError({ op, reason: Reasons.Disabled, code: 'DISABLED', detail: 'client is disabled' }),
+        this.#makeError({ op, reason: Reasons.Disabled, code: 'DISABLED', detail: 'client is disabled' }),
       );
     }
 
@@ -992,7 +1137,7 @@ export class ArgusClient {
       const id = typeof input.decisionId === 'string' ? asciiLower(input.decisionId.trim()) : '';
       if (id === '') {
         return makeSkippedOutcome(
-          new ArgusError({
+          this.#makeError({
             op,
             reason: Reasons.MissingDecisionId,
             code: 'INVALID_DECISION_ID',
@@ -1002,7 +1147,7 @@ export class ArgusClient {
       }
       if (!UUID_V7_PATTERN.test(id)) {
         return this.#rejectOutcome(
-          new ArgusError({
+          this.#makeError({
             op,
             reason: Reasons.InvalidDecisionId,
             code: 'INVALID_DECISION_ID',
@@ -1012,7 +1157,7 @@ export class ArgusClient {
       }
       if (!VALID_OUTCOMES.has(input.type)) {
         return this.#rejectOutcome(
-          new ArgusError({
+          this.#makeError({
             op,
             reason: Reasons.InvalidEventType,
             code: 'INVALID_EVENT_TYPE',
@@ -1072,7 +1217,7 @@ export class ArgusClient {
         op,
         type: err instanceof Error ? err.name : typeof err,
       });
-      const error = new ArgusError({
+      const error = this.#makeError({
         op,
         reason: Reasons.InternalError,
         code: 'INTERNAL_ERROR',
@@ -1092,9 +1237,10 @@ export class ArgusClient {
   /**
    * Queues an outcome report for background delivery off the request path.
    *
-   * Bounded by `config.maxAsyncOutcomes` (default 256). Retries once after 250ms on
-   * transport error while the `events` circuit breaker is closed. Returns `true` if queued,
-   * `false` if dropped (disabled, shut down, or queue full).
+   * Bounded by `config.maxAsyncOutcomes` (default 256) with bounded concurrent HTTP
+   * deliveries (max 8). Retries once after 250ms on transport error while the `events`
+   * circuit breaker is closed. Returns `true` if queued, `false` if skipped or dropped
+   * (disabled, blank/invalid `decisionId`, invalid `type`, shut down, or queue full).
    */
   recordOutcomeAsync(input: OutcomeInput): boolean {
     if (this.#cfg.disabled) {
@@ -1102,8 +1248,29 @@ export class ArgusClient {
     }
 
     try {
+      const id = typeof input.decisionId === 'string' ? asciiLower(input.decisionId.trim()) : '';
+      if (id === '') {
+        return false;
+      }
+      if (!UUID_V7_PATTERN.test(id)) {
+        this.#logger.log('warn', 'argus: outcome not sent', {
+          op: 'events',
+          reason: Reasons.InvalidDecisionId,
+          error: 'decision id is not a UUID version 7',
+        });
+        return false;
+      }
+      if (!VALID_OUTCOMES.has(input.type)) {
+        this.#logger.log('warn', 'argus: outcome not sent', {
+          op: 'events',
+          reason: Reasons.InvalidEventType,
+          error: 'unsupported event type',
+        });
+        return false;
+      }
+
       const captured: OutcomeInput = {
-        decisionId: input.decisionId,
+        decisionId: id,
         type: input.type,
         occurredAt: input.occurredAt ?? this.#clock.now(),
       };
@@ -1113,22 +1280,14 @@ export class ArgusClient {
         return false;
       }
 
-      if (this.#inFlightAsync.size >= this.#cfg.maxAsyncOutcomes) {
+      if (this.#pendingAsyncCount >= this.#cfg.maxAsyncOutcomes) {
         this.#dropOutcome(captured, 'queue_full', { limit: this.#cfg.maxAsyncOutcomes });
         return false;
       }
 
-      const task = this.#deliverOutcome(captured);
-      this.#inFlightAsync.add(task);
-      task.finally(() => {
-        this.#inFlightAsync.delete(task);
-        if (this.#inFlightAsync.size === 0) {
-          for (const notify of this.#drainWaiters) {
-            notify();
-          }
-          this.#drainWaiters.clear();
-        }
-      });
+      this.#pendingAsyncCount += 1;
+      this.#asyncQueue.push({ input: captured, retried: false });
+      this.#pumpAsyncQueue();
 
       return true;
     } catch (err) {
@@ -1148,40 +1307,53 @@ export class ArgusClient {
    */
   async shutdown(timeoutMs?: number): Promise<boolean> {
     this.#closing = true;
+    this.#draining += 1;
     for (const timer of this.#retryTimers) {
       timer.ref?.();
     }
-    if (this.#inFlightAsync.size === 0) {
-      return true;
-    }
 
-    const drainPromise = new Promise<boolean>((resolve) => {
-      if (this.#inFlightAsync.size === 0) {
-        resolve(true);
-        return;
-      }
-      const onDrained = (): void => {
-        resolve(true);
-      };
-      this.#drainWaiters.add(onDrained);
-    });
-
-    if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
-      return drainPromise;
-    }
-
+    let onDrained: (() => void) | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeoutPromise = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => {
-        resolve(false);
-      }, timeoutMs);
-    });
 
     try {
+      if (this.#pendingAsyncCount === 0) {
+        return true;
+      }
+
+      const drainPromise = new Promise<boolean>((resolve) => {
+        if (this.#pendingAsyncCount === 0) {
+          resolve(true);
+          return;
+        }
+        onDrained = (): void => {
+          resolve(true);
+        };
+        this.#drainWaiters.add(onDrained);
+      });
+
+      if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
+        return await drainPromise;
+      }
+
+      const timeoutPromise = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => {
+          resolve(false);
+        }, timeoutMs);
+      });
+
       return await Promise.race([drainPromise, timeoutPromise]);
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
+      }
+      if (onDrained !== undefined) {
+        this.#drainWaiters.delete(onDrained);
+      }
+      this.#draining = Math.max(0, this.#draining - 1);
+      if (this.#draining === 0) {
+        for (const retryTimer of this.#retryTimers) {
+          retryTimer.unref?.();
+        }
       }
     }
   }
@@ -1193,11 +1365,11 @@ export class ArgusClient {
   async netIntel(ip: string, opts?: CallOptions): Promise<NetIntel> {
     const op: Operation = 'netintel';
     if (this.#cfg.disabled) {
-      throw new ArgusError({ op, reason: Reasons.Disabled, code: 'DISABLED', detail: 'client is disabled' });
+      throw this.#makeError({ op, reason: Reasons.Disabled, code: 'DISABLED', detail: 'client is disabled' });
     }
     const addr = parseCanonicalIp(ip);
     if (!addr) {
-      throw new ArgusError({
+      throw this.#makeError({
         op,
         reason: Reasons.InvalidIp,
         code: 'INVALID_IP',
@@ -1234,11 +1406,11 @@ export class ArgusClient {
   async lookup(ip: string, opts?: LookupOptions): Promise<LookupResult> {
     const op: Operation = 'lookup';
     if (this.#cfg.disabled) {
-      throw new ArgusError({ op, reason: Reasons.Disabled, code: 'DISABLED', detail: 'client is disabled' });
+      throw this.#makeError({ op, reason: Reasons.Disabled, code: 'DISABLED', detail: 'client is disabled' });
     }
     const addr = parseCanonicalIp(ip);
     if (!addr) {
-      throw new ArgusError({
+      throw this.#makeError({
         op,
         reason: Reasons.InvalidIp,
         code: 'INVALID_IP',
@@ -1271,7 +1443,7 @@ export class ArgusClient {
     if (!result.ok) {
       let failure = result.error;
       if (failure.statusCode === 404) {
-        failure = new ArgusError({
+        failure = this.#makeError({
           op,
           reason: failure.reason,
           code: 'NOT_FOUND',
@@ -1301,35 +1473,69 @@ export class ArgusClient {
     return this.toJSON();
   }
 
-  async #deliverOutcome(input: OutcomeInput): Promise<void> {
+  #pumpAsyncQueue(): void {
+    while (this.#activeAsyncWorkers < MAX_CONCURRENT_ASYNC_OUTCOMES && this.#asyncQueue.length > 0) {
+      const next = this.#asyncQueue.shift()!;
+      this.#activeAsyncWorkers += 1;
+      void this.#runAsyncWorker(next);
+    }
+  }
+
+  #finishPendingOutcome(): void {
+    this.#pendingAsyncCount = Math.max(0, this.#pendingAsyncCount - 1);
+    if (this.#pendingAsyncCount === 0 && this.#drainWaiters.size > 0) {
+      for (const notify of this.#drainWaiters) {
+        notify();
+      }
+      this.#drainWaiters.clear();
+    }
+  }
+
+  #scheduleOutcomeRetry(input: OutcomeInput): void {
+    const timer = setTimeout(() => {
+      this.#retryTimers.delete(timer);
+      this.#asyncQueue.unshift({ input, retried: true });
+      this.#pumpAsyncQueue();
+    }, OUTCOME_RETRY_DELAY_MS);
+    this.#retryTimers.add(timer);
+    if (this.#draining === 0) {
+      timer.unref?.();
+    }
+  }
+
+  async #runAsyncWorker(item: PendingAsyncOutcome): Promise<void> {
+    let rescheduledForRetry = false;
     try {
-      let result = await this.recordOutcome(input);
-      if (result.reason === Reasons.TransportError && this.#breakers[ROUTE_EVENTS].isClosedLocally()) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            this.#retryTimers.delete(timer);
-            resolve();
-          }, OUTCOME_RETRY_DELAY_MS);
-          this.#retryTimers.add(timer);
-          if (!this.#closing) {
-            timer.unref?.();
-          }
-        });
-        const retried = await this.recordOutcome(input);
-        if (retried.reason !== Reasons.BreakerOpen) {
-          result = retried;
-        }
+      const result = await this.recordOutcome(item.input);
+      if (
+        !item.retried &&
+        result.reason === Reasons.TransportError &&
+        this.#breakers[ROUTE_EVENTS].isClosedLocally()
+      ) {
+        rescheduledForRetry = true;
+        this.#scheduleOutcomeRetry(item.input);
+        return;
       }
       if (!result.error || result.reason === Reasons.MissingDecisionId) {
         return;
       }
-      this.#dropOutcome(input, result.reason ?? Reasons.InternalError);
+      const finalReason =
+        item.retried && result.reason === Reasons.BreakerOpen
+          ? Reasons.TransportError
+          : (result.reason ?? Reasons.InternalError);
+      this.#dropOutcome(item.input, finalReason);
     } catch (err) {
       this.#logger.log('error', 'argus: unexpected error delivering async outcome', {
         op: 'events',
         type: err instanceof Error ? err.name : typeof err,
       });
-      this.#dropOutcome(input, Reasons.InternalError);
+      this.#dropOutcome(item.input, Reasons.InternalError);
+    } finally {
+      this.#activeAsyncWorkers = Math.max(0, this.#activeAsyncWorkers - 1);
+      if (!rescheduledForRetry) {
+        this.#finishPendingOutcome();
+      }
+      this.#pumpAsyncQueue();
     }
   }
 
@@ -1526,7 +1732,7 @@ export class ArgusClient {
     if (!permit) {
       return {
         ok: false,
-        error: new ArgusError({
+        error: this.#makeError({
           op: call.op,
           reason: Reasons.BreakerOpen,
           code: 'BREAKER_OPEN',
@@ -1612,10 +1818,10 @@ export class ArgusClient {
     const startedMs = Date.now();
 
     if (callerSignal?.aborted) {
-      const abortErr = new CallerAbortError(callerSignal.reason);
+      const abortErr = new CallerAbortError(callerSignal.reason, this.#redact);
       return {
         ok: false,
-        error: new ArgusError({
+        error: this.#makeError({
           op: call.op,
           reason: Reasons.Canceled,
           code: 'CANCELED',
@@ -1629,7 +1835,7 @@ export class ArgusClient {
       const timeoutErr = new HardTimeoutError();
       return {
         ok: false,
-        error: new ArgusError({
+        error: this.#makeError({
           op: call.op,
           reason: Reasons.TransportError,
           code: 'TRANSPORT_ERROR',
@@ -1665,13 +1871,14 @@ export class ArgusClient {
 
     const raceControlPromise = new Promise<never>((_, reject) => {
       deadlineTimer = setTimeout(() => {
-        reqController.abort(new HardTimeoutError());
-        reject(new HardTimeoutError());
+        const timeoutErr = new HardTimeoutError();
+        reqController.abort(timeoutErr);
+        reject(timeoutErr);
       }, call.timeoutMs);
 
       if (callerSignal) {
         onCallerAbort = () => {
-          const abortErr = new CallerAbortError(callerSignal.reason);
+          const abortErr = new CallerAbortError(callerSignal.reason, this.#redact);
           reqController.abort(abortErr);
           reject(abortErr);
         };
@@ -1685,7 +1892,11 @@ export class ArgusClient {
       text: string;
     }> => {
       const response = await this.#fetch(url, init);
-      const text = await readBoundedText(response, MAX_RESPONSE_BYTES);
+      if (reqController.signal.aborted) {
+        await cancelBodySafely(response);
+        throw abortReason(reqController.signal);
+      }
+      const text = await readBoundedText(response, MAX_RESPONSE_BYTES, reqController.signal);
       return { status: response.status, headers: response.headers, text };
     })();
 
@@ -1701,7 +1912,7 @@ export class ArgusClient {
       if (err instanceof ResponseTooLargeError) {
         return {
           ok: false,
-          error: new ArgusError({
+          error: this.#makeError({
             op: call.op,
             reason: Reasons.InvalidResponse,
             code: 'INVALID_RESPONSE',
@@ -1713,12 +1924,13 @@ export class ArgusClient {
 
       const isCallerAbort = err instanceof CallerAbortError || callerSignal?.aborted === true;
       if (isCallerAbort) {
-        const abortErr = err instanceof CallerAbortError ? err : new CallerAbortError(callerSignal?.reason);
+        const abortErr =
+          err instanceof CallerAbortError ? err : new CallerAbortError(callerSignal?.reason, this.#redact);
         // Parity across PanoptID SDKs: a caller timeout that still gave Argus >= half its budget counts as transport_error.
         const countAsTransport = abortErr.isTimeout && elapsedMs >= call.timeoutMs / 2;
         return {
           ok: false,
-          error: new ArgusError({
+          error: this.#makeError({
             op: call.op,
             reason: countAsTransport ? Reasons.TransportError : Reasons.Canceled,
             code: countAsTransport ? 'TRANSPORT_ERROR' : 'CANCELED',
@@ -1734,7 +1946,7 @@ export class ArgusClient {
 
       return {
         ok: false,
-        error: new ArgusError({
+        error: this.#makeError({
           op: call.op,
           reason: Reasons.TransportError,
           code: 'TRANSPORT_ERROR',
@@ -1759,7 +1971,7 @@ export class ArgusClient {
       } catch {
         return {
           ok: false,
-          error: new ArgusError({
+          error: this.#makeError({
             op: call.op,
             reason: Reasons.InvalidResponse,
             code: 'INVALID_RESPONSE',
@@ -1773,7 +1985,7 @@ export class ArgusClient {
       if (parsed === undefined) {
         return {
           ok: false,
-          error: new ArgusError({
+          error: this.#makeError({
             op: call.op,
             reason: Reasons.InvalidResponse,
             code: 'INVALID_RESPONSE',
@@ -1803,8 +2015,9 @@ export class ArgusClient {
     if (text) {
       try {
         const decoded: unknown = JSON.parse(text);
-        problem = parseProblem(decoded);
-        if (problem) {
+        const parsedProblem = parseProblem(decoded);
+        if (parsedProblem) {
+          problem = redactProblem(parsedProblem, this.#redact);
           detail = this.#logger.redact(describeProblem(problem));
         }
       } catch {
@@ -1817,7 +2030,7 @@ export class ArgusClient {
 
     return {
       ok: false,
-      error: new ArgusError({
+      error: this.#makeError({
         op: call.op,
         reason,
         code,

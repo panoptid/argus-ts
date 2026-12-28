@@ -10,21 +10,31 @@ Security fixes are released as patch versions of the latest minor release.
 
 ## Reporting a vulnerability
 
-Please do **not** open a public issue for a security problem.
+**Please do not report security vulnerabilities through public GitHub issues.**
 
-Report it privately through GitHub: open the
-[Security tab](https://github.com/panoptid/argus-ts/security) of this repository and
-choose "Report a vulnerability". If that form is not available to you, open a public
-issue that only asks for a private contact, without any detail of the problem.
+Instead, report them privately using one of the following channels:
 
-Include, as far as you can:
+1. **GitHub Security Advisories (preferred):** Open a private vulnerability report directly on the
+   [Security tab](https://github.com/panoptid/argus-ts/security) of this repository
+   (**Security → Advisories → Report a vulnerability**).
+2. **Email:** Send the report to [security@panoptid.online](mailto:security@panoptid.online).
+   This address is reserved for vulnerability reports.
 
-- the SDK version and the Node.js or Bun version;
-- what an attacker can do and what is needed to do it;
-- a minimal reproduction.
+Please do not submit security reports through the pilot request form on panoptid.online.
 
-Never include a real API key, HMAC secret, phone number or customer data. If a
+### What to include
+
+- the SDK version and the Node.js or Bun version (or commit SHA);
+- steps to reproduce or a minimal proof of concept;
+- potential security or privacy impact (e.g., PII exposure, secret leakage, bypass, DoS).
+
+Never include a real API key, HMAC secret, phone number, or customer data. If a
 credential was exposed, rotate it first.
+
+### Response expectations
+
+- Acknowledgement within **48 hours**
+- Coordinated disclosure once a fix and release are available
 
 ## Scope
 
@@ -40,8 +50,9 @@ of what we want to hear about:
 - a way to make an evaluation reject or block beyond its configured timeout, turning an
   Argus outage into an outage of the calling application.
 
-Out of scope here: the Argus service itself and the PanoptID websites. Report those to
-PanoptID through your usual support contact.
+Out of scope here: the Argus service itself and the PanoptID websites. Report
+vulnerabilities in those privately to [security@panoptid.online](mailto:security@panoptid.online)
+as described in [panoptid/.github/SECURITY.md](https://github.com/panoptid/.github/blob/main/SECURITY.md).
 
 ## Your part
 

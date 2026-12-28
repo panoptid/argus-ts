@@ -234,6 +234,9 @@ export class SharedBreakerStore {
       return { ok: false, error: new StoreSkippedError() };
     }
 
+    const clampedWait = Number.isFinite(waitMs) ? waitMs : BREAKER_STORE_TIMEOUT_MS;
+    const effectiveWaitMs = Math.max(1, Math.min(clampedWait, BREAKER_STORE_TIMEOUT_MS));
+
     const opController = new AbortController();
     let settled = false;
     let opTimer: ReturnType<typeof setTimeout> | undefined;
@@ -254,11 +257,12 @@ export class SharedBreakerStore {
       };
 
       opTimer = setTimeout(() => {
-        opController.abort();
-        if (settle({ ok: false, error: new StoreTimeoutError() })) {
+        const timeoutErr = new StoreTimeoutError();
+        if (settle({ ok: false, error: timeoutErr })) {
           this.#abandoned += 1;
+          opController.abort(timeoutErr);
         }
-      }, BREAKER_STORE_TIMEOUT_MS);
+      }, effectiveWaitMs);
 
       let rawPromise: Promise<T>;
       try {
@@ -282,34 +286,26 @@ export class SharedBreakerStore {
       );
     });
 
-    const effectiveWaitMs = Math.max(1, Math.min(waitMs, BREAKER_STORE_TIMEOUT_MS));
-    if (effectiveWaitMs >= BREAKER_STORE_TIMEOUT_MS && !callerSignal) {
+    if (!callerSignal) {
       return opResultPromise;
     }
 
-    let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let onCallerAbort: (() => void) | undefined;
-
-    const waitPromise = new Promise<{ ok: false; error: unknown }>((resolve) => {
-      waitTimer = setTimeout(() => {
-        resolve({ ok: false, error: new StoreTimeoutError() });
-      }, effectiveWaitMs);
-
-      if (callerSignal) {
-        onCallerAbort = () => {
-          resolve({ ok: false, error: callerSignal.reason ?? new StoreTimeoutError() });
-        };
-        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    const abortPromise = new Promise<{ ok: false; error: unknown }>((resolve) => {
+      if (callerSignal.aborted) {
+        resolve({ ok: false, error: callerSignal.reason ?? new StoreTimeoutError() });
+        return;
       }
+      onCallerAbort = () => {
+        resolve({ ok: false, error: callerSignal.reason ?? new StoreTimeoutError() });
+      };
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
     });
 
     try {
-      return await Promise.race([opResultPromise, waitPromise]);
+      return await Promise.race([opResultPromise, abortPromise]);
     } finally {
-      if (waitTimer !== undefined) {
-        clearTimeout(waitTimer);
-      }
-      if (callerSignal && onCallerAbort) {
+      if (onCallerAbort) {
         callerSignal.removeEventListener('abort', onCallerAbort);
       }
     }
@@ -343,6 +339,8 @@ export class RouteBreaker {
   #probing = false;
   #dirty = false;
   #announcedOpenUntilMs = 0;
+  #clampedRemoteRawUntilMs = 0;
+  #clampedRemoteEffectiveUntilMs = 0;
 
   constructor(
     route: BreakerRoute,
@@ -394,9 +392,35 @@ export class RouteBreaker {
         if (typeof remote.failures === 'number' && Number.isFinite(remote.failures)) {
           failures = Math.max(failures, Math.max(0, Math.trunc(remote.failures)));
         }
-        const remoteOpenUntil = clampOpenUntil(remote.openUntilMs, nowMs);
+        const rawRemoteOpenUntil =
+          typeof remote.openUntilMs === 'number' && Number.isFinite(remote.openUntilMs) && remote.openUntilMs > 0
+            ? remote.openUntilMs
+            : 0;
+        let remoteOpenUntil: number;
+        if (rawRemoteOpenUntil > nowMs + MAX_BREAKER_OPEN_DURATION_MS) {
+          if (this.#clampedRemoteEffectiveUntilMs > 0 && rawRemoteOpenUntil <= this.#clampedRemoteRawUntilMs) {
+            // Already observed this corrupt far-future timestamp; keep its original 1h cap so it cannot slide forward.
+            remoteOpenUntil = this.#clampedRemoteEffectiveUntilMs;
+          } else {
+            remoteOpenUntil = nowMs + MAX_BREAKER_OPEN_DURATION_MS;
+            this.#clampedRemoteRawUntilMs = rawRemoteOpenUntil;
+            this.#clampedRemoteEffectiveUntilMs = remoteOpenUntil;
+          }
+        } else {
+          this.#clampedRemoteRawUntilMs = 0;
+          this.#clampedRemoteEffectiveUntilMs = 0;
+          remoteOpenUntil = clampOpenUntil(rawRemoteOpenUntil, nowMs);
+        }
+
         if (remoteOpenUntil > openUntilMs) {
           openUntilMs = remoteOpenUntil;
+          if (openUntilMs > nowMs) {
+            this.#local.openSync(
+              this.key,
+              { failures, openUntilMs },
+              (openUntilMs - nowMs) + BREAKER_FAILURE_WINDOW_MS,
+            );
+          }
         }
       }
     }

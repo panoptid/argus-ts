@@ -7,6 +7,44 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (`argus-doctor --json` CLI output):** Standardized `argus-doctor --json` to the
+  canonical cross-SDK JSON schema v2 (`schema_version: 2`, `sdk: "argus-ts"`, `version`,
+  `base_url`, `ok`, `checks`, and optional `latency_ms` / `recommended_timeouts_ms` with
+  snake_case keys, omitted under `--no-network`). Programmatic `runDoctor()` callers keep
+  the camelCase `DoctorReport` type, with new `toDoctorJsonReport()` and `formatDoctorJson()`
+  helpers exported from `cli/doctor`.
+- Aligned `SECURITY.md` with organization-wide private vulnerability reporting
+  (`security@panoptid.online`, GitHub Security Advisories, 48-hour acknowledgement SLA, no
+  public-issue fallback).
+
+### Fixed
+
+- Cached clamped `remoteOpenUntil` timestamps from shared `BreakerStore` entries in the local
+  breaker so corrupt far-future open timestamps cannot slide 1 hour forward on every request
+  or spam store reads / warning logs.
+- Counted short caller-wait timeouts (`< 50 ms`) toward `SharedBreakerStore` cooldown and
+  prevented late store resolutions from clearing active cooldowns.
+- Propagated `AbortSignal` into response body reads, rejected oversized `Content-Length`
+  headers early, raced the `arrayBuffer()` fallback against abort/timeout, and cancelled
+  `response.body` across abort, timeout, and size-cap paths.
+- Redacted `ArgusError.cause` chains and RFC 9457 `ArgusError.problem` string fields through
+  the client redactor before attaching, and added redacting `toJSON()` and
+  `util.inspect.custom` serializers.
+- Hardened `argus-doctor`: caught invalid `ArgusClient` config errors (such as spaced API keys)
+  as structured `config` check failures, enforced a total request deadline timer per probe,
+  hardened `redactUrl` against C1 controls, Unicode Bidi overrides, and `arg_*` tokens, and
+  sanitized CLI stderr errors without echoing values after `=`.
+- Hardened Express and Fastify adapters: logged/exposed redacted `extractInput` errors via
+  optional `logger` / `onExtractError` while preserving fail-open, added a single-call `next`
+  guard catching synchronous `next()` throws in Express, and wrapped `getOutcome()` in
+  `try/catch` across both finish-listener and fallback paths.
+- Validated non-empty UUIDv7 `decisionId` synchronously in `recordOutcomeAsync` before
+  consuming queue slots, capped concurrent in-flight outcome fetches independently of
+  `maxAsyncOutcomes`, and re-`unref()`'d pending retry timers when `shutdown(timeoutMs)`
+  times out.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added

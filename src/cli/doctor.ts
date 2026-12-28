@@ -10,13 +10,16 @@ import {
   MAX_TIMEOUT_MS,
   normalizeBaseUrl,
 } from '../config.js';
-import { ArgusError } from '../errors.js';
+import { ArgusError, InvalidConfigError } from '../errors.js';
 import { EntityHasher } from '../hash.js';
 import { createRedactor, redactUrl, sanitizeTerminalText } from '../redact.js';
 import { VERSION } from '../version.js';
 
 export const PROBE_IP = '8.8.8.8';
 export const PROBE_PATH = `/v1/netintel/${PROBE_IP}`;
+export const DOCTOR_JSON_SCHEMA_VERSION = 2;
+export const DOCTOR_SDK_NAME = 'argus-ts';
+const API_KEY_PATTERN = /^[\x21-\x7E]+$/;
 const MAX_PROBE_BODY_BYTES = 1024 * 1024;
 const PROBE_TIMEOUT_MS = MAX_TIMEOUT_MS;
 const DEFAULT_SAMPLE_PAUSE_MS = 100;
@@ -52,6 +55,32 @@ export interface DoctorReport {
   readonly recommendedTimeoutsMs?: DoctorRecommendation;
 }
 
+export interface DoctorJsonLatency {
+  readonly cold_connect_p95: number;
+  readonly cold_total_p95: number;
+  readonly keep_alive_p95: number;
+}
+
+export interface DoctorJsonRecommendation {
+  readonly connect_timeout: number;
+  readonly eval_timeout: number;
+  readonly events_timeout: number;
+}
+
+/**
+ * Canonical cross-SDK `argus-doctor --json` schema v2 payload.
+ */
+export interface DoctorJsonReport {
+  readonly schema_version: typeof DOCTOR_JSON_SCHEMA_VERSION;
+  readonly sdk: typeof DOCTOR_SDK_NAME;
+  readonly version: string;
+  readonly base_url: string;
+  readonly ok: boolean;
+  readonly checks: readonly DoctorCheck[];
+  readonly latency_ms?: DoctorJsonLatency;
+  readonly recommended_timeouts_ms?: DoctorJsonRecommendation;
+}
+
 export interface DoctorOptions {
   readonly baseUrl?: string;
   readonly apiKey?: string;
@@ -60,6 +89,8 @@ export interface DoctorOptions {
   readonly noNetwork?: boolean;
   /** Pause in ms between probe samples (default 100; tests may pass 0). */
   readonly samplePauseMs?: number;
+  /** Total deadline in ms per probe request (default 10000; tests may pass a shorter value). */
+  readonly probeTimeoutMs?: number;
 }
 
 export interface ProbeSample {
@@ -232,6 +263,7 @@ function probeOnce(
   targetUrl: URL,
   apiKey: string,
   agent: http.Agent | https.Agent,
+  timeoutMs = PROBE_TIMEOUT_MS,
 ): Promise<ProbeSample> {
   return new Promise<ProbeSample>((resolve, reject) => {
     const isHttps = targetUrl.protocol === 'https:';
@@ -240,10 +272,20 @@ function probeOnce(
     const startPerf = performance.now();
     let connectMs = 0;
     let settled = false;
+    let activeRes: http.IncomingMessage | undefined;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearDeadline = (): void => {
+      if (deadlineTimer !== undefined) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = undefined;
+      }
+    };
 
     const finishErr = (err: Error): void => {
       if (!settled) {
         settled = true;
+        clearDeadline();
         reject(err);
       }
     };
@@ -262,9 +304,14 @@ function probeOnce(
         method: 'GET',
         agent,
         headers,
-        timeout: PROBE_TIMEOUT_MS,
+        timeout: timeoutMs,
       },
       (res) => {
+        activeRes = res;
+        if (settled) {
+          res.destroy();
+          return;
+        }
         if (connectMs === 0) {
           connectMs = Math.max(0, performance.now() - startPerf);
         }
@@ -288,6 +335,7 @@ function probeOnce(
           }
           try {
             settled = true;
+            clearDeadline();
             const totalMs = Math.max(0.01, performance.now() - startPerf);
             const dateHeader = res.headers.date;
             const parsedDate = typeof dateHeader === 'string' ? Date.parse(dateHeader) : Number.NaN;
@@ -306,6 +354,13 @@ function probeOnce(
         });
       },
     );
+
+    deadlineTimer = setTimeout(() => {
+      const deadlineErr = new Error('request deadline exceeded');
+      activeRes?.destroy(deadlineErr);
+      req.destroy(deadlineErr);
+      finishErr(deadlineErr);
+    }, timeoutMs);
 
     req.on('socket', (socket) => {
       if (isHttps) {
@@ -333,6 +388,7 @@ async function measureMode(
   samplesCount: number,
   cold: boolean,
   pauseMs: number,
+  timeoutMs: number,
 ): Promise<{ samples: ProbeSample[]; lastError?: unknown }> {
   const isHttps = targetUrl.protocol === 'https:';
   const makeAgent = (): http.Agent | https.Agent =>
@@ -348,7 +404,7 @@ async function measureMode(
     if (!cold) {
       // Warm up the pooled connection once before recording samples.
       try {
-        await probeOnce(targetUrl, apiKey, agent);
+        await probeOnce(targetUrl, apiKey, agent, timeoutMs);
       } catch (err) {
         lastError = err;
       }
@@ -360,7 +416,7 @@ async function measureMode(
         agent = makeAgent();
       }
       try {
-        const s = await probeOnce(targetUrl, apiKey, agent);
+        const s = await probeOnce(targetUrl, apiKey, agent, timeoutMs);
         samples.push(s);
       } catch (err) {
         lastError = err;
@@ -391,6 +447,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const hmacSecret = typeof options.hmacSecret === 'string' ? options.hmacSecret : '';
   const samplesCount = Math.min(Math.max(Math.trunc(options.samples ?? 20), 3), 100);
   const pauseMs = Math.max(0, options.samplePauseMs ?? DEFAULT_SAMPLE_PAUSE_MS);
+  const probeTimeoutMs = Math.max(1, Math.trunc(options.probeTimeoutMs ?? PROBE_TIMEOUT_MS));
 
   const redactor = createRedactor([apiKey, options.apiKey ?? '', hmacSecret], 300);
   const safeErr = (err: unknown): string => {
@@ -404,20 +461,25 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     checkHmacSecret(hmacSecret),
   ];
 
+  const setConfigCheck = (status: CheckStatus, message: string): void => {
+    const entry: DoctorCheck = { id: 'config', status, message };
+    const existingIdx = checks.findIndex((check) => check.id === 'config');
+    if (existingIdx >= 0) {
+      checks[existingIdx] = entry;
+    } else {
+      checks.push(entry);
+    }
+  };
+
   let normalizedBaseUrl: string | undefined;
   try {
     normalizedBaseUrl = normalizeBaseUrl(rawBaseUrl);
-    checks.push({
-      id: 'config',
-      status: 'ok',
-      message: 'The endpoint URL is acceptable.',
-    });
+    if (apiKey !== '' && !API_KEY_PATTERN.test(apiKey)) {
+      throw new InvalidConfigError('apiKey must consist of visible ASCII characters');
+    }
+    setConfigCheck('ok', 'The endpoint URL is acceptable.');
   } catch (err) {
-    checks.push({
-      id: 'config',
-      status: 'fail',
-      message: err instanceof Error ? err.message : 'Invalid endpoint URL.',
-    });
+    setConfigCheck('fail', safeErr(err));
   }
 
   let latencyMs: DoctorLatency | undefined;
@@ -431,11 +493,12 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     });
   } else if (normalizedBaseUrl) {
     const probeUrl = new URL(`${normalizedBaseUrl}${PROBE_PATH}`);
-    const coldResult = await measureMode(probeUrl, apiKey, samplesCount, true, pauseMs);
+    const probeApiKey = API_KEY_PATTERN.test(apiKey) ? apiKey : '';
+    const coldResult = await measureMode(probeUrl, probeApiKey, samplesCount, true, pauseMs, probeTimeoutMs);
     let warmSamples: ProbeSample[] = [];
     let lastErr = coldResult.lastError;
     if (coldResult.samples.length > 0) {
-      const warmResult = await measureMode(probeUrl, apiKey, samplesCount, false, pauseMs);
+      const warmResult = await measureMode(probeUrl, probeApiKey, samplesCount, false, pauseMs, probeTimeoutMs);
       warmSamples = warmResult.samples;
       if (warmResult.lastError !== undefined) {
         lastErr = warmResult.lastError;
@@ -491,84 +554,91 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       recommendedTimeoutsMs = recommendTimeouts(latencyMs);
 
       // API key verification via the SDK's own NetIntel call.
-      const sdkClient = new ArgusClient(
-        {
-          baseUrl: normalizedBaseUrl,
-          apiKey: apiKey || 'none',
-          hmacSecret: 'not-used-by-read-only-calls',
-          evalTimeoutMs: PROBE_TIMEOUT_MS,
-          netIntelTimeoutMs: PROBE_TIMEOUT_MS,
-        },
-        { logger: {} },
-      );
-
+      let sdkClient: ArgusClient | undefined;
       try {
-        const intel = await sdkClient.netIntel(PROBE_IP);
-        if (apiKey === '') {
-          checks.push({
-            id: 'api-key',
-            status: 'warn',
-            message: `No API key was given, yet ${PROBE_PATH} answered 200. Is this an Argus endpoint?`,
-          });
-        } else {
-          const details = intel.network
-            ? ` (AS${intel.network.asn} ${sanitizeTerminalText(intel.network.organization ?? '', 80)})`.replace(
-                /\s+\)/,
-                ')',
-              )
-            : '';
-          checks.push({
-            id: 'api-key',
-            status: 'ok',
-            message: `API key accepted; ${PROBE_PATH} answered${details}.`,
-          });
-        }
+        sdkClient = new ArgusClient(
+          {
+            baseUrl: normalizedBaseUrl,
+            apiKey: apiKey || 'none',
+            hmacSecret: 'not-used-by-read-only-calls',
+            evalTimeoutMs: probeTimeoutMs,
+            netIntelTimeoutMs: probeTimeoutMs,
+          },
+          { logger: {} },
+        );
       } catch (err) {
-        const failure = err instanceof ArgusError ? err : undefined;
-        if (failure?.statusCode === 404) {
-          checks.push({
-            id: 'api-key',
-            status: 'fail',
-            message: `${PROBE_PATH} answered 404: the base URL does not point at an Argus API.`,
-          });
-        } else if (
-          (failure && failure.statusCode >= 300 && failure.statusCode < 400) ||
-          (failure && /redirect/i.test(failure.detail))
-        ) {
-          checks.push({
-            id: 'api-key',
-            status: 'fail',
-            message:
-              'The endpoint answers with a redirect, which the SDK refuses to follow. Use the final URL as base URL.',
-          });
-        } else if (apiKey === '' && failure?.statusCode === 401) {
-          checks.push({
-            id: 'api-key',
-            status: 'info',
-            message:
-              'No API key was given (ARGUS_API_KEY): key not checked. The endpoint asks for one, as expected.',
-          });
-        } else if (failure?.statusCode === 401 || failure?.statusCode === 403) {
-          checks.push({
-            id: 'api-key',
-            status: 'fail',
-            message: `API key rejected with HTTP ${failure.statusCode}.`,
-          });
-        } else if (failure?.statusCode === 429) {
-          checks.push({
-            id: 'api-key',
-            status: 'warn',
-            message: 'Rate limited: key not verified. Try again with fewer --samples.',
-          });
-        } else {
-          checks.push({
-            id: 'api-key',
-            status: 'fail',
-            message: `Key not verified: ${safeErr(err)}`,
-          });
+        setConfigCheck('fail', safeErr(err));
+      }
+
+      if (sdkClient) {
+        try {
+          const intel = await sdkClient.netIntel(PROBE_IP);
+          if (apiKey === '') {
+            checks.push({
+              id: 'api-key',
+              status: 'warn',
+              message: `No API key was given, yet ${PROBE_PATH} answered 200. Is this an Argus endpoint?`,
+            });
+          } else {
+            const details = intel.network
+              ? ` (AS${intel.network.asn} ${sanitizeTerminalText(intel.network.organization ?? '', 80)})`.replace(
+                  /\s+\)/,
+                  ')',
+                )
+              : '';
+            checks.push({
+              id: 'api-key',
+              status: 'ok',
+              message: `API key accepted; ${PROBE_PATH} answered${details}.`,
+            });
+          }
+        } catch (err) {
+          const failure = err instanceof ArgusError ? err : undefined;
+          if (failure?.statusCode === 404) {
+            checks.push({
+              id: 'api-key',
+              status: 'fail',
+              message: `${PROBE_PATH} answered 404: the base URL does not point at an Argus API.`,
+            });
+          } else if (
+            (failure && failure.statusCode >= 300 && failure.statusCode < 400) ||
+            (failure && /redirect/i.test(failure.detail))
+          ) {
+            checks.push({
+              id: 'api-key',
+              status: 'fail',
+              message:
+                'The endpoint answers with a redirect, which the SDK refuses to follow. Use the final URL as base URL.',
+            });
+          } else if (apiKey === '' && failure?.statusCode === 401) {
+            checks.push({
+              id: 'api-key',
+              status: 'info',
+              message:
+                'No API key was given (ARGUS_API_KEY): key not checked. The endpoint asks for one, as expected.',
+            });
+          } else if (failure?.statusCode === 401 || failure?.statusCode === 403) {
+            checks.push({
+              id: 'api-key',
+              status: 'fail',
+              message: `API key rejected with HTTP ${failure.statusCode}.`,
+            });
+          } else if (failure?.statusCode === 429) {
+            checks.push({
+              id: 'api-key',
+              status: 'warn',
+              message: 'Rate limited: key not verified. Try again with fewer --samples.',
+            });
+          } else {
+            checks.push({
+              id: 'api-key',
+              status: 'fail',
+              message: `Key not verified: ${safeErr(err)}`,
+            });
+          }
+        } finally {
+          await sdkClient.shutdown(1_000);
         }
-      } finally {
-        await sdkClient.shutdown(1_000);
       }
 
       // Clock skew check from the fastest pooled sample.
@@ -596,6 +666,49 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     ...(latencyMs !== undefined ? { latencyMs } : {}),
     ...(recommendedTimeoutsMs !== undefined ? { recommendedTimeoutsMs } : {}),
   };
+}
+
+/**
+ * Converts a programmatic `DoctorReport` into the canonical cross-SDK CLI JSON schema v2.
+ */
+export function toDoctorJsonReport(report: DoctorReport): DoctorJsonReport {
+  return {
+    schema_version: DOCTOR_JSON_SCHEMA_VERSION,
+    sdk: DOCTOR_SDK_NAME,
+    version: report.version,
+    base_url: report.baseUrl,
+    ok: report.ok,
+    checks: report.checks.map((check) => ({
+      id: check.id,
+      status: check.status,
+      message: check.message,
+    })),
+    ...(report.latencyMs !== undefined
+      ? {
+          latency_ms: {
+            cold_connect_p95: report.latencyMs.coldConnectP95,
+            cold_total_p95: report.latencyMs.coldTotalP95,
+            keep_alive_p95: report.latencyMs.keepAliveP95,
+          },
+        }
+      : {}),
+    ...(report.recommendedTimeoutsMs !== undefined
+      ? {
+          recommended_timeouts_ms: {
+            connect_timeout: report.recommendedTimeoutsMs.connectTimeoutMs,
+            eval_timeout: report.recommendedTimeoutsMs.evalTimeoutMs,
+            events_timeout: report.recommendedTimeoutsMs.eventsTimeoutMs,
+          },
+        }
+      : {}),
+  };
+}
+
+/**
+ * Formats a `DoctorReport` as pretty-printed canonical cross-SDK JSON (schema v2).
+ */
+export function formatDoctorJson(report: DoctorReport): string {
+  return `${JSON.stringify(toDoctorJsonReport(report), null, 2)}\n`;
 }
 
 /**
@@ -662,6 +775,7 @@ export interface CliIO {
   readonly stdout?: (chunk: string) => void;
   readonly stderr?: (chunk: string) => void;
   readonly samplePauseMs?: number;
+  readonly probeTimeoutMs?: number;
 }
 
 /**
@@ -680,6 +794,11 @@ export async function runDoctorCli(argv: readonly string[], io: CliIO = {}): Pro
   let asJson = false;
   let showVersion = false;
   let showHelp = false;
+
+  const sanitizeCliToken = (raw: string): string => {
+    const cliRedactor = createRedactor([apiKey, env.ARGUS_API_KEY ?? '', env.ARGUS_HMAC_SECRET ?? ''], 120);
+    return sanitizeTerminalText(cliRedactor(raw), 80);
+  };
 
   const takeValue = (flag: string, inlineValue: string | undefined, index: number): { value: string; nextIndex: number } | undefined => {
     if (inlineValue !== undefined) {
@@ -740,7 +859,7 @@ export async function runDoctorCli(argv: readonly string[], io: CliIO = {}): Pro
         return 2;
       }
       if (!/^-?[0-9]+$/.test(taken.value.trim())) {
-        stderr(`argus-doctor: invalid value for --samples: ${taken.value}\n`);
+        stderr(`argus-doctor: invalid value for --samples: ${sanitizeCliToken(taken.value)}\n`);
         return 2;
       }
       samples = Number(taken.value.trim());
@@ -748,7 +867,8 @@ export async function runDoctorCli(argv: readonly string[], io: CliIO = {}): Pro
       continue;
     }
 
-    stderr(`argus-doctor: unexpected argument ${JSON.stringify(arg)}\n`);
+    const displayArg = sanitizeCliToken(eqIndex >= 0 ? flag : arg);
+    stderr(`argus-doctor: unexpected argument ${JSON.stringify(displayArg)}\n`);
     return 2;
   }
 
@@ -768,10 +888,11 @@ export async function runDoctorCli(argv: readonly string[], io: CliIO = {}): Pro
     samples,
     noNetwork,
     ...(io.samplePauseMs !== undefined ? { samplePauseMs: io.samplePauseMs } : {}),
+    ...(io.probeTimeoutMs !== undefined ? { probeTimeoutMs: io.probeTimeoutMs } : {}),
   });
 
   if (asJson) {
-    stdout(`${JSON.stringify(report, null, 2)}\n`);
+    stdout(formatDoctorJson(report));
   } else {
     stdout(formatDoctorReport(report));
   }

@@ -1,3 +1,5 @@
+import { createRedactor, type Redactor } from './redact.js';
+
 /**
  * Stable, machine-readable cause suitable as a metric label.
  * An HTTP status without a dedicated constant is reported as `"http_<status>"`,
@@ -125,6 +127,161 @@ export function parseProblem(raw: unknown): Problem | undefined {
   };
 }
 
+const MAX_CAUSE_DEPTH = 5;
+const DEFAULT_ERROR_REDACTOR: Redactor = createRedactor();
+const REDACTED_CAUSE_BRAND = Symbol('argus.redactedCause');
+
+export function markRedactedCause<T extends Error>(err: T): T {
+  Object.defineProperty(err, REDACTED_CAUSE_BRAND, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return err;
+}
+
+function isRedactedCause(value: unknown): value is Error {
+  return (
+    value instanceof Error &&
+    (value as unknown as Record<PropertyKey, unknown>)[REDACTED_CAUSE_BRAND] === true
+  );
+}
+
+function redactStackLines(stack: string, redact: Redactor): string {
+  return stack
+    .split(/\r?\n/)
+    .map((line) => redact(line))
+    .join('\n');
+}
+
+/**
+ * Returns a copy of an RFC 9457 Problem document with all string fields passed through `redact`.
+ */
+export function redactProblem(problem: Problem, redact: Redactor = DEFAULT_ERROR_REDACTOR): Problem {
+  const errors = problem.errors?.map((entry) => ({
+    field: redact(entry.field),
+    code: redact(entry.code),
+    message: redact(entry.message),
+  }));
+  return {
+    type: redact(problem.type),
+    title: redact(problem.title),
+    status: problem.status,
+    ...(problem.detail !== undefined ? { detail: redact(problem.detail) } : {}),
+    ...(problem.instance !== undefined ? { instance: redact(problem.instance) } : {}),
+    ...(errors !== undefined ? { errors } : {}),
+  };
+}
+
+function redactCauseInner(
+  cause: unknown,
+  redact: Redactor,
+  seen: WeakSet<object>,
+  depth: number,
+): Error | undefined {
+  if (cause === undefined || cause === null) {
+    return undefined;
+  }
+  if (depth >= MAX_CAUSE_DEPTH) {
+    const truncated = new Error('[cause chain truncated]');
+    truncated.stack = `${truncated.name}: ${truncated.message}`;
+    return markRedactedCause(truncated);
+  }
+  if (cause instanceof Error) {
+    if (seen.has(cause)) {
+      const circular = new Error('[circular cause]');
+      circular.stack = `${circular.name}: ${circular.message}`;
+      return markRedactedCause(circular);
+    }
+    seen.add(cause);
+
+    const safeName = redact(cause.name || 'Error');
+    const safeMessage = redact(cause.message ?? '');
+    const aggErrors = (cause as { errors?: unknown }).errors;
+    const rawNested =
+      'cause' in cause && cause.cause !== undefined
+        ? cause.cause
+        : Array.isArray(aggErrors) && aggErrors.length > 0
+          ? aggErrors[0]
+          : undefined;
+    const safeNested =
+      rawNested !== undefined ? redactCauseInner(rawNested, redact, seen, depth + 1) : undefined;
+
+    const safeErr = new Error(safeMessage, safeNested !== undefined ? { cause: safeNested } : undefined);
+    safeErr.name = safeName;
+    if (typeof cause.stack === 'string') {
+      safeErr.stack = redactStackLines(cause.stack, redact);
+    }
+    return markRedactedCause(safeErr);
+  }
+  if (typeof cause === 'object') {
+    if (seen.has(cause)) {
+      const circular = new Error('[circular cause]');
+      circular.stack = `${circular.name}: ${circular.message}`;
+      return markRedactedCause(circular);
+    }
+    seen.add(cause);
+    let text: string;
+    try {
+      const rawMsg = (cause as { message?: unknown }).message;
+      text = typeof rawMsg === 'string' ? rawMsg : String(cause);
+    } catch {
+      text = '[unserializable cause]';
+    }
+    const safeErr = new Error(redact(text));
+    safeErr.stack = `${safeErr.name}: ${safeErr.message}`;
+    return markRedactedCause(safeErr);
+  }
+  const safeErr = new Error(redact(String(cause)));
+  safeErr.stack = `${safeErr.name}: ${safeErr.message}`;
+  return markRedactedCause(safeErr);
+}
+
+/**
+ * Wraps and redacts an arbitrary thrown cause (and its nested `cause` chain) so secrets,
+ * tokens, phone-like digit runs, and arbitrary enumerable properties never leak into logs.
+ */
+export function redactErrorCause(cause: unknown, redact: Redactor = DEFAULT_ERROR_REDACTOR): Error | undefined {
+  return redactCauseInner(cause, redact, new WeakSet<object>(), 0);
+}
+
+function serializeRedactedCause(
+  cause: unknown,
+  redact: Redactor,
+  seen: WeakSet<object>,
+  depth: number,
+): Record<string, unknown> | undefined {
+  if (cause === undefined || cause === null) {
+    return undefined;
+  }
+  if (depth >= MAX_CAUSE_DEPTH) {
+    return { name: 'Error', message: '[cause chain truncated]' };
+  }
+  if (cause instanceof Error) {
+    if (seen.has(cause)) {
+      return { name: 'Error', message: '[circular cause]' };
+    }
+    seen.add(cause);
+    const nested =
+      'cause' in cause && cause.cause !== undefined
+        ? serializeRedactedCause(cause.cause, redact, seen, depth + 1)
+        : undefined;
+    return {
+      name: redact(cause.name || 'Error'),
+      message: redact(cause.message ?? ''),
+      ...(nested !== undefined ? { cause: nested } : {}),
+    };
+  }
+  if (typeof cause === 'object') {
+    if (seen.has(cause)) {
+      return { name: 'Error', message: '[circular cause]' };
+    }
+    seen.add(cause);
+  }
+  return { name: 'Error', message: redact(String(cause)) };
+}
+
 export interface ArgusErrorInit {
   readonly op: Operation;
   readonly reason: Reason;
@@ -137,8 +294,8 @@ export interface ArgusErrorInit {
 
 /**
  * Describes why a call to Argus produced no usable answer.
- * Its message is always safe to log: it contains no secrets, raw identifiers,
- * or raw HTTP response bodies.
+ * Its message, problem fields, and cause chain are redacted so they never leak
+ * secrets, raw identifiers, or raw HTTP response bodies into loggers or serializers.
  */
 export class ArgusError extends Error {
   readonly op: Operation;
@@ -147,20 +304,49 @@ export class ArgusError extends Error {
   readonly statusCode: number;
   readonly problem?: Problem;
   readonly detail: string;
+  readonly #redact: Redactor;
 
-  constructor(init: ArgusErrorInit) {
-    const detail = init.detail ?? '';
+  constructor(init: ArgusErrorInit, redact?: Redactor) {
+    const effectiveRedact = redact ?? DEFAULT_ERROR_REDACTOR;
+    const detail = init.detail !== undefined ? effectiveRedact(init.detail) : '';
     const message = detail ? `argus: ${init.op}: ${init.reason}: ${detail}` : `argus: ${init.op}: ${init.reason}`;
-    super(message, init.cause !== undefined ? { cause: init.cause } : undefined);
+    const safeCause =
+      init.cause !== undefined
+        ? isRedactedCause(init.cause)
+          ? init.cause
+          : redactErrorCause(init.cause, effectiveRedact)
+        : undefined;
+    super(message, safeCause !== undefined ? { cause: safeCause } : undefined);
     this.name = 'ArgusError';
     this.op = init.op;
     this.reason = init.reason;
     this.code = init.code;
     this.statusCode = init.statusCode ?? 0;
     this.detail = detail;
+    this.#redact = effectiveRedact;
     if (init.problem !== undefined) {
-      this.problem = init.problem;
+      this.problem = redactProblem(init.problem, effectiveRedact);
     }
+  }
+
+  toJSON(): Record<string, unknown> {
+    const serializedCause =
+      this.cause !== undefined ? serializeRedactedCause(this.cause, this.#redact, new WeakSet<object>(), 0) : undefined;
+    return {
+      name: this.name,
+      message: this.#redact(this.message),
+      op: this.op,
+      reason: this.reason,
+      code: this.code,
+      statusCode: this.statusCode,
+      detail: this.#redact(this.detail),
+      ...(this.problem !== undefined ? { problem: redactProblem(this.problem, this.#redact) } : {}),
+      ...(serializedCause !== undefined ? { cause: serializedCause } : {}),
+    };
+  }
+
+  [Symbol.for('nodejs.util.inspect.custom')](): Record<string, unknown> {
+    return this.toJSON();
   }
 }
 
@@ -177,6 +363,6 @@ export class InvalidConfigError extends ArgusError {
       detail,
     });
     this.name = 'InvalidConfigError';
-    this.message = `argus: invalid configuration: ${detail}`;
+    this.message = `argus: invalid configuration: ${this.detail}`;
   }
 }

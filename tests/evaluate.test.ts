@@ -554,3 +554,201 @@ test('evaluate survives disabled client, throwing normalizer, throwing logger, a
     await f.close();
   }
 });
+
+test('readBoundedText honors AbortSignal, cancels response.body on timeout/cap breach, rejects oversized Content-Length, and bounds arrayBuffer fallback', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    // 1. Signal-ignoring fetch with a hanging streaming body: timeout must cancel response.body.
+    let streamCancelledOnTimeout = false;
+    let bodyCancelSpyCalledOnTimeout = false;
+    const timeoutClient = new ArgusClient(
+      { baseUrl: 'https://api.panoptid.online', apiKey: TEST_API_KEY, hmacSecret: TEST_HMAC_SECRET, evalTimeoutMs: 50 },
+      {
+        logger: {},
+        fetch: async () => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"decision":'));
+            },
+            cancel() {
+              streamCancelledOnTimeout = true;
+            },
+          });
+          const origCancel = stream.cancel.bind(stream);
+          stream.cancel = (...args) => {
+            bodyCancelSpyCalledOnTimeout = true;
+            return origCancel(...args);
+          };
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'application/json' } });
+        },
+      },
+    );
+    const timeoutDecision = await timeoutClient.evaluateOtpSend({ ip: TEST_IP });
+    assert.equal(timeoutDecision.failOpen, true);
+    assert.equal(timeoutDecision.failOpenReason, Reasons.TransportError);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(streamCancelledOnTimeout, true, 'underlying stream cancel() must fire on timeout');
+    assert.equal(bodyCancelSpyCalledOnTimeout, true, 'response.body.cancel() must fire on timeout');
+
+    // 2. Signal-ignoring fetch resolving AFTER timeout must still cancel its body on late resolution.
+    let lateBodyCancelled = false;
+    const lateClient = new ArgusClient(
+      { baseUrl: 'https://api.panoptid.online', apiKey: TEST_API_KEY, hmacSecret: TEST_HMAC_SECRET, evalTimeoutMs: 30 },
+      {
+        logger: {},
+        fetch: async () => {
+          await new Promise((r) => setTimeout(r, 60));
+          const stream = new ReadableStream<Uint8Array>({
+            cancel() {
+              lateBodyCancelled = true;
+            },
+          });
+          return new Response(stream, { status: 200 });
+        },
+      },
+    );
+    const lateDecision = await lateClient.evaluateOtpSend({ ip: TEST_IP });
+    assert.equal(lateDecision.failOpenReason, Reasons.TransportError);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(lateBodyCancelled, true, 'late-resolving fetch response body must be cancelled');
+
+    // 3. Oversized Content-Length fails fast without reading stream chunks and cancels body.
+    let pullCalled = false;
+    let getReaderCalled = false;
+    let contentLengthCancelled = false;
+    const clClient = new ArgusClient(
+      { baseUrl: 'https://api.panoptid.online', apiKey: TEST_API_KEY, hmacSecret: TEST_HMAC_SECRET, evalTimeoutMs: 500 },
+      {
+        logger: {},
+        fetch: async () => {
+          const stream = new ReadableStream<Uint8Array>(
+            {
+              pull() {
+                pullCalled = true;
+              },
+              cancel() {
+                contentLengthCancelled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          );
+          const origGetReader = stream.getReader.bind(stream);
+          stream.getReader = ((...args: Parameters<typeof stream.getReader>) => {
+            getReaderCalled = true;
+            return origGetReader(...args);
+          }) as typeof stream.getReader;
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Length': String(2 * 1024 * 1024) },
+          });
+        },
+      },
+    );
+    const clDecision = await clClient.evaluateOtpSend({ ip: TEST_IP });
+    assert.equal(clDecision.failOpenReason, Reasons.InvalidResponse);
+    assert.equal(getReaderCalled, false, 'oversized Content-Length must reject before acquiring stream reader');
+    assert.equal(pullCalled, false, 'oversized Content-Length must reject before reading body');
+    assert.equal(contentLengthCancelled, true, 'oversized Content-Length must cancel response.body');
+
+    // 4. Chunked cap breach invokes response.body.cancel() and swallows cancel rejections cleanly.
+    let capBreachCancelCalled = false;
+    const capClient = new ArgusClient(
+      { baseUrl: 'https://api.panoptid.online', apiKey: TEST_API_KEY, hmacSecret: TEST_HMAC_SECRET, evalTimeoutMs: 500 },
+      {
+        logger: {},
+        fetch: async () => {
+          const chunk = new Uint8Array(600 * 1024);
+          let sent = 0;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              sent += 1;
+              controller.enqueue(chunk);
+              if (sent >= 3) {
+                controller.close();
+              }
+            },
+            cancel() {
+              capBreachCancelCalled = true;
+              return Promise.reject(new Error('cancel failed'));
+            },
+          });
+          return new Response(stream, { status: 200 });
+        },
+      },
+    );
+    const capDecision = await capClient.evaluateOtpSend({ ip: TEST_IP });
+    assert.equal(capDecision.failOpenReason, Reasons.InvalidResponse);
+    assert.equal(capBreachCancelCalled, true);
+
+    // 5. arrayBuffer() fallback (no body.getReader) races abort signal and rejects > 1 MiB.
+    const arrayBufTimeoutClient = new ArgusClient(
+      { baseUrl: 'https://api.panoptid.online', apiKey: TEST_API_KEY, hmacSecret: TEST_HMAC_SECRET, evalTimeoutMs: 40 },
+      {
+        logger: {},
+        fetch: async () =>
+          ({
+            status: 200,
+            headers: new Headers(),
+            body: null,
+            arrayBuffer: () => new Promise<ArrayBuffer>(() => {}),
+          }) as unknown as Response,
+      },
+    );
+    const started = Date.now();
+    const abTimeoutDecision = await arrayBufTimeoutClient.evaluateOtpSend({ ip: TEST_IP });
+    assert.equal(abTimeoutDecision.failOpenReason, Reasons.TransportError);
+    assert.ok(Date.now() - started < 1_000);
+
+    const arrayBufLargeClient = new ArgusClient(
+      { baseUrl: 'https://api.panoptid.online', apiKey: TEST_API_KEY, hmacSecret: TEST_HMAC_SECRET, evalTimeoutMs: 500 },
+      {
+        logger: {},
+        fetch: async () =>
+          ({
+            status: 200,
+            headers: new Headers(),
+            body: null,
+            arrayBuffer: async () => new ArrayBuffer(1024 * 1024 + 16),
+          }) as unknown as Response,
+      },
+    );
+    const abLargeDecision = await arrayBufLargeClient.evaluateOtpSend({ ip: TEST_IP });
+    assert.equal(abLargeDecision.failOpenReason, Reasons.InvalidResponse);
+
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(unhandled, [], 'no unhandled rejections during body cancellation');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('Reasons exposes exact canonical cross-SDK fail-open reason constants plus http_<status>', async () => {
+  assert.deepEqual(Reasons, {
+    Disabled: 'disabled',
+    InvalidIp: 'invalid_ip',
+    InvalidEventType: 'invalid_event_type',
+    MissingDecisionId: 'missing_decision_id',
+    InvalidDecisionId: 'invalid_decision_id',
+    BreakerOpen: 'breaker_open',
+    Canceled: 'canceled',
+    TransportError: 'transport_error',
+    RateLimited: 'rate_limited',
+    InvalidResponse: 'invalid_response',
+    InternalError: 'internal_error',
+  });
+  assert.equal(Object.keys(Reasons).length, 11);
+
+  const f = await createFixture(jsonReply(502, ''));
+  try {
+    const decision = await f.client.evaluateOtpSend({ ip: TEST_IP });
+    assert.equal(decision.failOpen, true);
+    assert.equal(decision.failOpenReason, 'http_502');
+  } finally {
+    await f.close();
+  }
+});

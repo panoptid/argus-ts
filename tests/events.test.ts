@@ -262,3 +262,130 @@ test('await client.shutdown() without timeout drains active 250ms retry pause in
   assert.notEqual(stdout.trim(), '', 'process exited early while awaiting shutdown() during retry pause');
   assert.deepEqual(JSON.parse(stdout), { drained: true, calls: 2, afterShutdown: true });
 });
+
+test('recordOutcomeAsync rejects blank/invalid decisionId synchronously without consuming queue slots', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  const f = await createFixture(
+    async (_req, res) => {
+      await gate;
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(ACCEPTED_BODY);
+    },
+    { maxAsyncOutcomes: 2 },
+  );
+
+  try {
+    // Burst of blank and invalid UUIDv7 calls must never consume queue slots or drop valid outcomes.
+    for (let i = 0; i < 20; i += 1) {
+      assert.equal(f.client.recordOutcomeAsync({ decisionId: '', type: OutcomeTypes.OtpVerify }), false);
+      assert.equal(f.client.recordOutcomeAsync({ decisionId: '   ', type: OutcomeTypes.OtpVerify }), false);
+      assert.equal(
+        f.client.recordOutcomeAsync({
+          decisionId: '9b2f1c3e-5a7d-4e8f-9a1b-2c3d4e5f6a7b', // UUIDv4, not v7
+          type: OutcomeTypes.OtpVerify,
+        }),
+        false,
+      );
+    }
+    assert.equal(f.client.droppedOutcomes, 0);
+    assert.equal(f.server.count, 0);
+
+    // Queue slots are still completely available for valid outcomes.
+    assert.equal(f.client.recordOutcomeAsync({ decisionId: TEST_DECISION_ID, type: OutcomeTypes.OtpVerify }), true);
+    assert.equal(f.client.recordOutcomeAsync({ decisionId: TEST_DECISION_ID, type: OutcomeTypes.OtpVerify }), true);
+    assert.equal(f.client.recordOutcomeAsync({ decisionId: TEST_DECISION_ID, type: OutcomeTypes.OtpVerify }), false);
+    assert.equal(f.client.droppedOutcomes, 1);
+
+    release();
+    assert.equal(await f.client.shutdown(2_000), true);
+    assert.equal(f.server.count, 2);
+  } finally {
+    await f.close();
+  }
+});
+
+test('recordOutcomeAsync bounds concurrent in-flight outcome HTTP fetches independently of maxAsyncOutcomes', async () => {
+  let active = 0;
+  let maxObservedActive = 0;
+  const totalToQueue = 24;
+
+  const f = await createFixture(
+    async (_req, res) => {
+      active += 1;
+      maxObservedActive = Math.max(maxObservedActive, active);
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      active -= 1;
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(ACCEPTED_BODY);
+    },
+    { maxAsyncOutcomes: 32 },
+  );
+
+  try {
+    for (let i = 0; i < totalToQueue; i += 1) {
+      assert.equal(
+        f.client.recordOutcomeAsync({ decisionId: TEST_DECISION_ID, type: OutcomeTypes.OtpVerify }),
+        true,
+      );
+    }
+
+    assert.equal(await f.client.shutdown(5_000), true);
+    assert.equal(f.server.count, totalToQueue);
+    assert.equal(f.client.droppedOutcomes, 0);
+    assert.ok(maxObservedActive <= 8, `expected <= 8 concurrent fetches, observed ${maxObservedActive}`);
+    assert.equal(maxObservedActive, 8, `expected concurrency pool to saturate at 8, observed ${maxObservedActive}`);
+  } finally {
+    await f.close();
+  }
+});
+
+test('timed-out shutdown(timeoutMs) unrefs pending retry timers so child process exits without waiting', async () => {
+  const indexUrl = new URL('../src/index.js', import.meta.url).href;
+  const script = `
+    import { ArgusClient, OutcomeTypes } from ${JSON.stringify(indexUrl)};
+    let calls = 0;
+    let markFirstFailed;
+    const firstFailed = new Promise((r) => { markFirstFailed = r; });
+    const client = new ArgusClient(
+      {
+        baseUrl: 'http://127.0.0.1:1',
+        apiKey: ${JSON.stringify(TEST_API_KEY)},
+        hmacSecret: 'argus-example-hmac-secret-change-me',
+        breakerFailureThreshold: 5,
+        eventsTimeoutMs: 2000,
+      },
+      {
+        logger: {},
+        fetch: async () => {
+          calls += 1;
+          if (calls === 1) {
+            markFirstFailed();
+            throw new Error('transient failure');
+          }
+          return new Response(${JSON.stringify(ACCEPTED_BODY)}, {
+            status: 202,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        },
+      },
+    );
+    client.recordOutcomeAsync({ decisionId: ${JSON.stringify(TEST_DECISION_ID)}, type: OutcomeTypes.OtpVerify });
+    await firstFailed;
+    await new Promise((r) => setTimeout(r, 20));
+    const drained = await client.shutdown(20);
+    process.stdout.write(JSON.stringify({ drained, calls }));
+  `;
+
+  const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+    timeout: 10_000,
+  });
+  assert.deepEqual(
+    JSON.parse(stdout),
+    { drained: false, calls: 1 },
+    'timed-out shutdown(timeoutMs) must unref retry timers and exit before retry fires',
+  );
+});

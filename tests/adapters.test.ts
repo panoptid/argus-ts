@@ -22,12 +22,15 @@ import { OutcomeTypes, type Decision } from '../src/index.js';
 import {
   ACCEPTED_BODY,
   ALLOW_BODY,
+  assertNoLeaks,
   createFixture,
   jsonReply,
+  LogCollector,
   TEST_API_KEY,
   TEST_DECISION_ID,
   TEST_HMAC_SECRET,
   TEST_IP,
+  TEST_PHONE,
 } from './helpers.js';
 
 test('Express adapter extracts IP, allows/blocks requests, and records outcome on finish', async () => {
@@ -364,6 +367,148 @@ test('Express and Fastify adapters never turn a block decision into allow when o
     });
     await fastifyExtractErrPreHandler({ ip: TEST_IP, headers: {} }, reply);
   } finally {
+    await f.close();
+  }
+});
+
+test('Express and Fastify adapters safely log/expose extractInput errors, guard Express next(), and catch getOutcome() throws', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  const f = await createFixture(
+    jsonReply(200, JSON.stringify({ decision_id: TEST_DECISION_ID, decision: 'challenge' })),
+  );
+
+  try {
+    // 1. Express extractInput error: logs redacted warning, calls onExtractError with redacted Error, fails open.
+    const expressHookErrors: Error[] = [];
+    const customLogs = new LogCollector();
+    const expressExtractMw = createArgusMiddleware(f.client, {
+      logger: customLogs,
+      extractInput: () => {
+        throw new Error(`extract failed for ${TEST_PHONE} key=${TEST_API_KEY}`);
+      },
+      onExtractError: (err) => {
+        expressHookErrors.push(err);
+        throw new Error('hook threw too');
+      },
+    });
+    const nextArg = await new Promise<unknown>((resolve) => {
+      expressExtractMw(
+        { ip: TEST_IP, headers: {} },
+        { locals: {}, status() { return this; }, json() { return this; } },
+        (err?: unknown) => resolve(err),
+      );
+    });
+    assert.equal(nextArg, undefined);
+    assert.equal(expressHookErrors.length, 1);
+    assertNoLeaks(expressHookErrors[0]!.message);
+    assert.equal(customLogs.count('warn', 'extractInput threw'), 1);
+    assertNoLeaks(customLogs.dump());
+
+    // 2. Fastify extractInput error: logs redacted warning to client logger, calls onExtractError, fails open.
+    const fastifyHookErrors: Error[] = [];
+    const fastifyExtractPre = createArgusPreHandler(f.client, {
+      extractInput: async () => {
+        throw new Error(`fastify extract ${TEST_PHONE} ${TEST_HMAC_SECRET}`);
+      },
+      onExtractError: async (err) => {
+        fastifyHookErrors.push(err);
+        throw new Error('async hook rejected');
+      },
+    });
+    await fastifyExtractPre(
+      { ip: TEST_IP, headers: {} },
+      { code() { return this; }, send() { return this; } },
+    );
+    assert.equal(fastifyHookErrors.length, 1);
+    assertNoLeaks(fastifyHookErrors[0]!.message);
+    assert.equal(f.logs.count('warn', 'extractInput threw'), 1);
+    assertNoLeaks(f.logs.dump());
+
+    // 3. Express onChallenge calling next() then throwing: next() must be called ONCE, never double-invoked.
+    let challengeNextCalls = 0;
+    const challengeNextArgs: unknown[] = [];
+    const challengeMw = createArgusMiddleware(f.client, {
+      extractInput: (req) => ({ ip: extractExpressClientIp(req) }),
+      onChallenge: (_req, _res, next) => {
+        next();
+        throw new Error('exploded after next()');
+      },
+    });
+    challengeMw(
+      { ip: TEST_IP, headers: {} },
+      { locals: {}, status() { return this; }, json() { return this; } },
+      (err?: unknown) => {
+        challengeNextCalls += 1;
+        challengeNextArgs.push(err);
+      },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(challengeNextCalls, 1, 'next() must not be double-invoked when onChallenge throws after next()');
+    assert.deepEqual(challengeNextArgs, [undefined]);
+    assert.equal(f.logs.count('warn', 'after next() was already called'), 1);
+
+    // 4. Express synchronous next() throwing: caught without unhandled rejection.
+    f.server.respond(jsonReply(200, ALLOW_BODY));
+    const allowMw = createArgusMiddleware(f.client, {
+      extractInput: (req) => ({ ip: extractExpressClientIp(req) }),
+    });
+    let syncThrowCalled = false;
+    allowMw(
+      { ip: TEST_IP, headers: {} },
+      { locals: {}, status() { return this; }, json() { return this; } },
+      () => {
+        syncThrowCalled = true;
+        throw new Error(`next boom ${TEST_API_KEY}`);
+      },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(syncThrowCalled, true);
+    assert.equal(f.logs.count('warn', 'next() threw synchronously'), 1);
+    assertNoLeaks(f.logs.dump());
+
+    // 5. recordOutcomeOnFinish wraps throwing getOutcome() in BOTH res.once and fallback (no res.once) paths.
+    const finishListeners: (() => void)[] = [];
+    const resWithOnce: ExpressResponseLike = {
+      locals: {},
+      status() { return this; },
+      json() { return this; },
+      once(_ev, fn) {
+        finishListeners.push(fn);
+      },
+    };
+    assert.doesNotThrow(() => {
+      recordOutcomeOnFinish(f.client, resWithOnce, () => {
+        throw new Error(`finish boom ${TEST_PHONE}`);
+      });
+    });
+    assert.doesNotThrow(() => {
+      for (const fn of finishListeners) {
+        fn();
+      }
+    });
+
+    const resWithoutOnce: ExpressResponseLike = {
+      locals: {},
+      status() { return this; },
+      json() { return this; },
+    };
+    assert.doesNotThrow(() => {
+      recordOutcomeOnFinish(f.client, resWithoutOnce, () => {
+        throw new Error(`fallback boom ${TEST_API_KEY}`);
+      });
+    });
+    assert.equal(f.logs.count('warn', 'getOutcome threw'), 2);
+    assertNoLeaks(f.logs.dump());
+
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(unhandled, [], 'adapter error paths must produce zero unhandled rejections');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
     await f.close();
   }
 });
