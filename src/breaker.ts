@@ -397,31 +397,7 @@ export class RouteBreaker {
         if (typeof remote.failures === 'number' && Number.isFinite(remote.failures)) {
           failures = Math.max(failures, Math.max(0, Math.trunc(remote.failures)));
         }
-        const rawRemoteOpenUntil =
-          typeof remote.openUntilMs === 'number' && Number.isFinite(remote.openUntilMs) && remote.openUntilMs > 0
-            ? remote.openUntilMs
-            : 0;
-        let remoteOpenUntil: number;
-        if (
-          this.#clampedRemoteEffectiveUntilMs > 0 &&
-          rawRemoteOpenUntil === this.#clampedRemoteRawUntilMs
-        ) {
-          // Same corrupt entry as before, even once it is less than 1h away: its period is already over or capped.
-          remoteOpenUntil = this.#clampedRemoteEffectiveUntilMs;
-        } else if (rawRemoteOpenUntil > nowMs + MAX_BREAKER_OPEN_DURATION_MS) {
-          if (this.#clampedRemoteEffectiveUntilMs > 0 && rawRemoteOpenUntil <= this.#clampedRemoteRawUntilMs) {
-            // Already observed this corrupt far-future timestamp; keep its original 1h cap so it cannot slide forward.
-            remoteOpenUntil = this.#clampedRemoteEffectiveUntilMs;
-          } else {
-            remoteOpenUntil = nowMs + MAX_BREAKER_OPEN_DURATION_MS;
-            this.#clampedRemoteRawUntilMs = rawRemoteOpenUntil;
-            this.#clampedRemoteEffectiveUntilMs = remoteOpenUntil;
-          }
-        } else {
-          this.#clampedRemoteRawUntilMs = 0;
-          this.#clampedRemoteEffectiveUntilMs = 0;
-          remoteOpenUntil = clampOpenUntil(rawRemoteOpenUntil, nowMs);
-        }
+        const remoteOpenUntil = this.#clampRemoteOpenUntil(remote.openUntilMs, nowMs);
 
         if (remoteOpenUntil > openUntilMs) {
           openUntilMs = remoteOpenUntil;
@@ -460,14 +436,27 @@ export class RouteBreaker {
     return {
       probe,
       succeeded: async () => {
-        const wasDirty = this.#dirty;
+        if (this.#clock.now() < this.#local.loadSync(this.key).openUntilMs) {
+          return;
+        }
+        if (!probe && !this.#dirty) {
+          return;
+        }
+        if (await this.#openedByPeer(waitMs)) {
+          this.#dirty = true;
+          return;
+        }
+        // Re-check local state after awaiting the shared store in case a concurrent
+        // in-process failure or HTTP 429 opened the breaker while we yielded.
+        if (this.#clock.now() < this.#local.loadSync(this.key).openUntilMs) {
+          this.#dirty = true;
+          return;
+        }
         this.#dirty = false;
-        if (probe || wasDirty) {
-          this.#local.clearFailuresSync(this.key);
-          this.#local.clearFailuresSync(this.#rejectionsKey);
-          if (this.#shared) {
-            await this.#shared.run(waitMs, (signal) => this.#shared!.store.clearFailures(this.key, signal));
-          }
+        this.#local.clearFailuresSync(this.key);
+        this.#local.clearFailuresSync(this.#rejectionsKey);
+        if (this.#shared) {
+          await this.#shared.run(waitMs, (signal) => this.#shared!.store.clearFailures(this.key, signal));
         }
         if (probe) {
           this.#logger.log('info', 'argus: circuit breaker closed, the endpoint has recovered', {
@@ -521,6 +510,62 @@ export class RouteBreaker {
         }
       },
     };
+  }
+
+  #clampRemoteOpenUntil(raw: unknown, nowMs: number): number {
+    const rawRemoteOpenUntil =
+      typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+    if (
+      this.#clampedRemoteEffectiveUntilMs > 0 &&
+      rawRemoteOpenUntil === this.#clampedRemoteRawUntilMs
+    ) {
+      // Same corrupt entry as before, even once it is less than 1h away: its period is already over or capped.
+      return this.#clampedRemoteEffectiveUntilMs;
+    }
+    if (rawRemoteOpenUntil > nowMs + MAX_BREAKER_OPEN_DURATION_MS) {
+      if (this.#clampedRemoteEffectiveUntilMs > 0 && rawRemoteOpenUntil <= this.#clampedRemoteRawUntilMs) {
+        // Already observed this corrupt far-future timestamp; keep its original 1h cap so it cannot slide forward.
+        return this.#clampedRemoteEffectiveUntilMs;
+      }
+      const capped = nowMs + MAX_BREAKER_OPEN_DURATION_MS;
+      this.#clampedRemoteRawUntilMs = rawRemoteOpenUntil;
+      this.#clampedRemoteEffectiveUntilMs = capped;
+      return capped;
+    }
+    this.#clampedRemoteRawUntilMs = 0;
+    this.#clampedRemoteEffectiveUntilMs = 0;
+    return clampOpenUntil(rawRemoteOpenUntil, nowMs);
+  }
+
+  /**
+   * Checks whether a peer process has opened the shared breaker while this call
+   * was in flight, and mirrors any active open window into the local store.
+   */
+  async #openedByPeer(waitMs: number): Promise<boolean> {
+    if (!this.#shared) {
+      return false;
+    }
+    const loaded = await this.#shared.run(waitMs, (signal) => this.#shared!.store.load(this.key, signal));
+    if (!loaded.ok || !loaded.value) {
+      return false;
+    }
+    const nowMs = this.#clock.now();
+    const remote = loaded.value;
+    const remoteOpenUntil = this.#clampRemoteOpenUntil(remote.openUntilMs, nowMs);
+    if (nowMs >= remoteOpenUntil) {
+      return false;
+    }
+    const remoteFailures =
+      typeof remote.failures === 'number' && Number.isFinite(remote.failures)
+        ? Math.max(0, Math.trunc(remote.failures))
+        : 0;
+    const failures = Math.max(this.#threshold, remoteFailures);
+    this.#local.openSync(
+      this.key,
+      { failures, openUntilMs: remoteOpenUntil },
+      (remoteOpenUntil - nowMs) + BREAKER_FAILURE_WINDOW_MS,
+    );
+    return true;
   }
 
   async #openBoth(durationMs: number, failures: number, waitMs: number): Promise<void> {

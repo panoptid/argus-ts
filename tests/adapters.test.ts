@@ -541,3 +541,89 @@ test('Express and Fastify adapters safely log/expose extractInput errors, guard 
     await f.close();
   }
 });
+
+test('Express and Fastify extractInput error logs redact formatted phones, underscore arg_* tokens, and C1/Cf split tokens while preserving safe metadata', async () => {
+  const f = await createFixture(jsonReply(200, ALLOW_BODY));
+  try {
+    const safeUuid = '019b1234-5678-7abc-8def-012345678901';
+    const safeTimestamp = '2026-12-29T12:00:00Z';
+    const expressLogs = new LogCollector();
+    const expressErrors: Error[] = [];
+
+    const expressMw = createArgusMiddleware(f.client, {
+      logger: expressLogs,
+      extractInput: () => {
+        throw new Error(
+          `bad phone +1 (415) 555-2671 dot=+7.999.123.4567 dash=8-999-123-45-67 tok=prefix_arg_live_0123456789abcdef split=arg_live_\u200B0123456789abcdef bidi=\u202E\u009B31m ip=${TEST_IP} ts=${safeTimestamp}`,
+        );
+      },
+      onExtractError: (err) => {
+        expressErrors.push(err);
+      },
+    });
+
+    const expressNextArg = await new Promise<unknown>((resolve) => {
+      expressMw(
+        { ip: TEST_IP, headers: {} },
+        { locals: {}, status() { return this; }, json() { return this; } },
+        (err?: unknown) => resolve(err),
+      );
+    });
+    assert.equal(expressNextArg, undefined, 'Express extractInput error must stay fail-open');
+    assert.equal(expressErrors.length, 1);
+
+    const expressCombined = `${expressErrors[0]!.message}\n${expressLogs.dump()}`;
+    for (const leaked of [
+      '+1 (415) 555-2671',
+      '415',
+      '2671',
+      '+7.999.123.4567',
+      '8-999-123-45-67',
+      'arg_live_0123456789abcdef',
+      '0123456789abcdef',
+      '\u200B',
+      '\u202E',
+      '\u009B',
+    ]) {
+      assert.equal(expressCombined.includes(leaked), false, `Express extractInput leaked ${JSON.stringify(leaked)}`);
+    }
+    assert.ok(expressCombined.includes(TEST_IP), 'documentary IPv4 must not be over-redacted');
+    assert.ok(expressCombined.includes(safeTimestamp), 'ISO timestamp must not be over-redacted');
+
+    const fastifyLogs = new LogCollector();
+    const fastifyErrors: Error[] = [];
+    const fastifyPre = createArgusPreHandler(f.client, {
+      logger: fastifyLogs,
+      extractInput: async () => {
+        throw new Error(
+          `fastify phone +7 999 123-45-67 ref-6281200000123 tok=prefix_arg_live_9876543210fedcba split=+7\u202E999\u009B7654321 id=${safeUuid}`,
+        );
+      },
+      onExtractError: (err) => {
+        fastifyErrors.push(err);
+      },
+    });
+
+    await fastifyPre(
+      { ip: TEST_IP, headers: {} },
+      { code() { return this; }, send() { return this; } },
+    );
+    assert.equal(fastifyErrors.length, 1);
+
+    const fastifyCombined = `${fastifyErrors[0]!.message}\n${fastifyLogs.dump()}`;
+    for (const leaked of [
+      '+7 999 123-45-67',
+      '6281200000123',
+      'arg_live_9876543210fedcba',
+      '9876543210fedcba',
+      '7654321',
+      '\u202E',
+      '\u009B',
+    ]) {
+      assert.equal(fastifyCombined.includes(leaked), false, `Fastify extractInput leaked ${JSON.stringify(leaked)}`);
+    }
+    assert.ok(fastifyCombined.includes(safeUuid), 'UUIDv7 must not be over-redacted');
+  } finally {
+    await f.close();
+  }
+});

@@ -503,13 +503,13 @@ Run preflight checks on the host that will run your service:
 
 ```bash
 export ARGUS_API_KEY=...
-npx argus-doctor
+npx --package=@panoptid/argus argus-doctor
 ```
 
 Local-only offline verification (e.g. in CI):
 
 ```bash
-npx argus-doctor --no-network --json
+npx --yes --package=@panoptid/argus argus-doctor --no-network --json
 ```
 
 | Option | Environment | Meaning |

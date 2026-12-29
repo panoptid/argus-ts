@@ -10,7 +10,8 @@ import {
   redactUrl,
   sanitizeTerminalText,
 } from '../src/index.js';
-import { createFixture, jsonReply, TEST_API_KEY, TEST_HMAC_SECRET, TEST_IP, TEST_PHONE } from './helpers.js';
+import { SafeLogger } from '../src/redact.js';
+import { createFixture, jsonReply, LogCollector, TEST_API_KEY, TEST_HMAC_SECRET, TEST_IP, TEST_PHONE } from './helpers.js';
 
 test('createRedactor masks apiKey, hmacSecret, Bearer tokens, arg_* tokens, and 8+ digit runs', () => {
   const redact = createRedactor([TEST_API_KEY, TEST_HMAC_SECRET]);
@@ -181,4 +182,146 @@ test('sanitizeTerminalText strips ANSI escapes and Unicode bidi overrides', () =
   assert.equal(clean.includes('\n'), false);
   assert.ok(clean.includes('Example'));
   assert.ok(clean.includes('Networks Next'));
+});
+
+test('createRedactor masks formatted phones, dot-separated + phones, underscore arg_* tokens, and C1/Cf split tokens', () => {
+  const redact = createRedactor([TEST_API_KEY, TEST_HMAC_SECRET, 'my_secret_value'], 512);
+
+  const mustRedactCases: readonly [string, string, string][] = [
+    ['US formatted phone', 'phone +1 (415) 555-2671 rejected', `phone ${REDACTED} rejected`],
+    ['international spaced/dashed phone', 'call +7 999 123-45-67 now', `call ${REDACTED} now`],
+    ['national dashed phone', 'sms 8-999-123-45-67', `sms ${REDACTED}`],
+    ['hyphen-preceded contiguous digits', 'ref-6281200000123', `ref-${REDACTED}`],
+    ['dot-separated + phone with trailing dot', 'dial +7.999.123.4567.', `dial ${REDACTED}.`],
+    ['dot-separated + Indonesian phone', 'tel +62.812.0000.0123 failed', `tel ${REDACTED} failed`],
+    ['area-code parentheses phone', 'phone (202) 555-0100 ok', `phone ${REDACTED} ok`],
+    ['plus with area-code parentheses', 'phone +(415) 555-2671 ok', `phone ${REDACTED} ok`],
+    ['8-digit prefix + dashed suffix (no tail leak)', 'num 08120000-0123', `num ${REDACTED}`],
+    ['non-date 4-2-2 dashed phone', 'num 0812-34-56', `num ${REDACTED}`],
+    ['7-digit + phone', 'seven +1234567', `seven ${REDACTED}`],
+    ['percent-encoded + phone', 'url %2B6281200000123', `url %2B${REDACTED}`],
+    ['underscore-adjacent arg_* token', 'prefix_arg_live_0123456789abcdef', `prefix_${REDACTED}`],
+    ['Cf-split arg_* token', 'arg_live_\u200B0123456789abcdef', REDACTED],
+    ['C1-split arg_* token (CSI)', 'arg_live_\u009B0123456789abcdef', REDACTED],
+    ['C1-split arg_* token (NEL)', 'arg_live_\u00850123456789abcdef', REDACTED],
+    ['underscore + Bidi-split arg_* token', 'prefix_arg_live_\u202E0123456789abcdef', `prefix_${REDACTED}`],
+    ['Bidi/Cf-split phone', '+7\u202E999\u200B1234567', REDACTED],
+    ['C1-split phone', '+7\u009B9991234567', REDACTED],
+    ['Cf-split configured secret', 'my_secret_\u200Bvalue', REDACTED],
+    ['C1 and Bidi control stripping', 'bidi \u202E\u009B31mtest', 'bidi 31mtest'],
+  ];
+
+  for (const [label, input, expected] of mustRedactCases) {
+    assert.equal(redact(input), expected, label);
+  }
+
+  // redactUrl also masks underscore-adjacent and Cf-split arg_* tokens.
+  assert.equal(
+    redactUrl('https://example.com/prefix_arg_live_0123456789abcdef'),
+    `https://example.com/prefix_${REDACTED}`,
+  );
+  assert.equal(
+    redactUrl('https://example.com/arg_live_\u200B0123456789abcdef'),
+    `https://example.com/${REDACTED}`,
+  );
+});
+
+test('createRedactor preserves IPv4/IPv6, ISO timestamps, ruleset versions, UUIDs, entity hashes, host:port, and durations', () => {
+  const redact = createRedactor([TEST_API_KEY, TEST_HMAC_SECRET], 512);
+
+  const mustKeepCases: readonly [string, string][] = [
+    ['IPv4 TEST-NET-3', '203.0.113.42'],
+    ['IPv4 TEST-NET-2', '198.51.100.10'],
+    ['IPv4 TEST-NET-1', '192.0.2.123'],
+    ['IPv4 loopback with port', '127.0.0.1:8080'],
+    ['IPv6 compressed', '2001:db8::1'],
+    ['IPv6 full', '2001:0db8:85a3:0000:0000:8a2e:0370:7334'],
+    ['IPv4-mapped IPv6', '::ffff:198.51.100.10'],
+    ['ISO date', '2026-12-29'],
+    ['parenthesized ISO date', '(2026-12-29)'],
+    ['ISO timestamp UTC', '2026-12-29T12:00:00Z'],
+    ['ISO timestamp millis', '2026-12-29T12:00:00.123Z'],
+    ['ISO timestamp nanos', '2026-12-29T12:00:00.123456789Z'],
+    ['ISO timestamp positive offset', '2026-12-29T12:00:00+02:00'],
+    ['ISO timestamp negative offset', '2026-12-29T12:00:00-05:00'],
+    ['ISO space-separated datetime', '2026-12-29 12:00:00Z'],
+    ['ruleset version', '2026-12-11.1'],
+    ['UUIDv7 mixed hex', '019b8a14-c210-7d3e-8b1a-4f9e2c1108ab'],
+    ['UUIDv7 12-digit tail', '019b1234-5678-7abc-8def-012345678901'],
+    ['UUIDv7 all-digit', '12345678-1234-7123-8123-123456789012'],
+    ['parenthesized all-digit UUID', '(12345678-1234-7123-8123-123456789012)'],
+    ['versioned entity hash', 'v1:06bf8ce17689765d9dde5877a7900c0b3206b4eec711bcad1ed93447e68e0ac5'],
+    ['versioned entity hash all-digit hex', 'v1:0123456789012345678901234567890123456789012345678901234567890123'],
+    ['v2 entity hash', 'v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'],
+    ['host with port', 'host:8080'],
+    ['latency duration', '1500ms'],
+  ];
+
+  for (const [label, input] of mustKeepCases) {
+    assert.equal(redact(input), input, `must not over-redact ${label}`);
+  }
+
+  // Combined realistic message preserves safe metadata while redacting the phone number.
+  const combined =
+    'ts=2026-12-29T12:00:00Z ruleset=2026-12-11.1 ip=203.0.113.42 host:8080 latency=1500ms id=019b1234-5678-7abc-8def-012345678901 hash=v1:06bf8ce17689765d9dde5877a7900c0b3206b4eec711bcad1ed93447e68e0ac5 phone=+1 (415) 555-2671';
+  const expectedCombined =
+    `ts=2026-12-29T12:00:00Z ruleset=2026-12-11.1 ip=203.0.113.42 host:8080 latency=1500ms id=019b1234-5678-7abc-8def-012345678901 hash=v1:06bf8ce17689765d9dde5877a7900c0b3206b4eec711bcad1ed93447e68e0ac5 phone=${REDACTED}`;
+  assert.equal(redact(combined), expectedCombined);
+});
+
+test('SafeLogger and createRedactor redact numeric values >= 1e7 while keeping smaller operational numbers', () => {
+  const logs = new LogCollector();
+  const redactor = createRedactor([TEST_API_KEY]);
+  const safeLogger = new SafeLogger(logs, redactor);
+
+  safeLogger.log('warn', 'structured phone context', {
+    phone: 79991234567,
+    negativePhone: -79991234567,
+    thresholdExact: 10_000_000,
+    nested: { msisdn: 79991234567, safePort: 8080 },
+    list: [79991234567, 503],
+    belowThreshold: 9_999_999,
+    status: 503,
+    retry_in_ms: 15_000,
+  });
+
+  assert.equal(logs.records.length, 1);
+  const ctx = logs.records[0]!.context as Record<string, unknown>;
+  assert.equal(ctx.phone, REDACTED);
+  assert.equal(ctx.negativePhone, REDACTED);
+  assert.equal(ctx.thresholdExact, REDACTED);
+  assert.deepEqual(ctx.nested, { msisdn: REDACTED, safePort: 8080 });
+  assert.deepEqual(ctx.list, [REDACTED, 503]);
+  assert.equal(ctx.belowThreshold, 9_999_999);
+  assert.equal(ctx.status, 503);
+  assert.equal(ctx.retry_in_ms, 15_000);
+  assert.equal(logs.dump().includes('79991234567'), false);
+
+  // Non-string numeric inputs passed directly to createRedactor (e.g. thrown numeric errors) are also redacted.
+  assert.equal(redactor(79991234567 as unknown as string), REDACTED);
+  assert.equal(redactor(10_000_000 as unknown as string), REDACTED);
+  assert.equal(redactor(9_999_999 as unknown as string), '9999999');
+  assert.equal(redactor(503 as unknown as string), '503');
+});
+
+test('createRedactor runs in linear time on large adversarial inputs', () => {
+  const redact = createRedactor([TEST_API_KEY, TEST_HMAC_SECRET]);
+
+  const adversarialInputs: readonly [string, string][] = [
+    ['512KB spaced near-miss digits', '1 1 1 1 1 1 1    '.repeat(32_000)],
+    ['512KB plus-dot near-miss digits', '+1...1...1...1...1...1....'.repeat(20_000)],
+    ['512KB dashed near-miss digits + LF', `${'1-2-3-4-5-6-7a'.repeat(36_000)}\n`],
+    ['512KB UUID prefix near-misses', '019b1234-5678-7abc-8def-'.repeat(21_000)],
+    ['512KB open-paren flood', `${'('.repeat(250_000)}12345)`],
+    ['1MB versioned-hash near-miss', `v${'1'.repeat(1_000_000)}`],
+    ['1MB alternating digits and spaces', '1 '.repeat(500_000)],
+  ];
+
+  for (const [label, payload] of adversarialInputs) {
+    const started = performance.now();
+    const out = redact(payload);
+    const elapsedMs = performance.now() - started;
+    assert.ok(out.length <= 259, `${label}: output length must be bounded`);
+    assert.ok(elapsedMs < 1_000, `${label}: redaction took ${elapsedMs.toFixed(1)}ms (expected linear time < 1000ms)`);
+  }
 });
