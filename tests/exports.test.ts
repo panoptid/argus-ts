@@ -24,7 +24,7 @@ test('dual ESM and CJS builds plus argus-doctor CLI work cleanly after build', a
   const esmMod = (await import(pathToFileURL(esmRoot).href)) as Record<string, unknown>;
   assert.equal(typeof esmMod.ArgusClient, 'function');
   assert.equal(typeof esmMod.EntityHasher, 'function');
-  assert.equal(esmMod.VERSION, '2.0.0');
+  assert.equal(esmMod.VERSION, '2.0.1');
   const esmChannels = esmMod.Channels as Record<string, string>;
   assert.equal(esmChannels.Telegram, 'telegram');
   assert.equal(esmChannels.FlashCall, 'flashcall');
@@ -43,7 +43,7 @@ test('dual ESM and CJS builds plus argus-doctor CLI work cleanly after build', a
   const cjsMod = require(cjsRoot) as Record<string, unknown>;
   assert.equal(typeof cjsMod.ArgusClient, 'function');
   assert.equal(typeof cjsMod.EntityHasher, 'function');
-  assert.equal(cjsMod.VERSION, '2.0.0');
+  assert.equal(cjsMod.VERSION, '2.0.1');
   const cjsChannels = cjsMod.Channels as Record<string, string>;
   assert.equal(cjsChannels.Telegram, 'telegram');
   assert.equal(cjsChannels.FlashCall, 'flashcall');
@@ -69,7 +69,7 @@ test('dual ESM and CJS builds plus argus-doctor CLI work cleanly after build', a
   assert.equal(report.schema_version, 2);
   assert.equal(report.sdk, 'argus-ts');
   assert.equal(report.ok, true);
-  assert.equal(report.version, '2.0.0');
+  assert.equal(report.version, '2.0.1');
   assert.equal(report.base_url, 'https://api.panoptid.online');
 });
 
