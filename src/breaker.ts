@@ -517,31 +517,10 @@ export class RouteBreaker {
         if (!probe && !this.#dirty) {
           return;
         }
-        if (await this.#openedByPeer(waitMs, postResponseRunOpts())) {
-          this.#dirty = true;
-          return;
-        }
-        // Re-check local state after awaiting the shared store in case a concurrent
-        // in-process failure or HTTP 429 opened the breaker while we yielded.
-        if (this.#clock.now() < this.#local.loadSync(this.key).openUntilMs) {
-          this.#dirty = true;
-          return;
-        }
-        this.#dirty = false;
-        this.#local.clearFailuresSync(this.key);
-        this.#local.clearFailuresSync(this.#rejectionsKey);
-        if (this.#shared) {
-          await this.#shared.run(
-            waitMs,
-            (signal) => this.#shared!.store.clearFailures(this.key, signal),
-            postResponseRunOpts(),
-          );
-        }
-        if (probe) {
-          this.#logger.log('info', 'argus: circuit breaker closed, the endpoint has recovered', {
-            op: this.route,
-          });
-        }
+        // Ask the shared store, then clear, as one sequence that always runs to its end: only the
+        // caller's wait is bounded. Giving up on the peer check instead would treat "unknown" as
+        // "not open" and wipe the failure streak of a breaker that a peer has just opened.
+        await this.#withinBudget(this.#recover(probe, waitMs), postResponseRunOpts());
       },
       failed: async () => {
         this.#dirty = true;
@@ -620,22 +599,70 @@ export class RouteBreaker {
     return clampOpenUntil(rawRemoteOpenUntil, nowMs);
   }
 
+  async #recover(probe: boolean, waitMs: number): Promise<void> {
+    if (await this.#openedByPeer(waitMs)) {
+      this.#dirty = true;
+      return;
+    }
+    // Re-check local state after awaiting the shared store in case a concurrent
+    // in-process failure or HTTP 429 opened the breaker while we yielded.
+    if (this.#clock.now() < this.#local.loadSync(this.key).openUntilMs) {
+      this.#dirty = true;
+      return;
+    }
+    this.#dirty = false;
+    this.#local.clearFailuresSync(this.key);
+    this.#local.clearFailuresSync(this.#rejectionsKey);
+    if (this.#shared) {
+      await this.#shared.run(waitMs, (signal) => this.#shared!.store.clearFailures(this.key, signal));
+    }
+    if (probe) {
+      this.#logger.log('info', 'argus: circuit breaker closed, the endpoint has recovered', {
+        op: this.route,
+      });
+    }
+  }
+
+  /** Awaits `work` for at most the caller's remaining budget; `work` itself keeps running. */
+  async #withinBudget(work: Promise<void>, opts?: StoreRunOptions): Promise<void> {
+    work.catch(() => {});
+    if (!this.#shared || !opts) {
+      return work;
+    }
+    const { callerSignal, callerWaitMs } = opts;
+    if (callerSignal?.aborted || (callerWaitMs !== undefined && callerWaitMs <= 0)) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const cutoff = new Promise<void>((resolve) => {
+      if (callerWaitMs !== undefined) {
+        timer = setTimeout(resolve, callerWaitMs);
+      }
+      if (callerSignal) {
+        onAbort = () => resolve();
+        callerSignal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+    try {
+      await Promise.race([work, cutoff]);
+    } finally {
+      clearTimeout(timer);
+      if (callerSignal && onAbort) {
+        callerSignal.removeEventListener('abort', onAbort);
+      }
+    }
+  }
+
   /**
    * Checks whether a peer process has opened the shared breaker while this call
    * was in flight, and mirrors any active open window into the local store.
    */
-  async #openedByPeer(waitMs: number, runOpts?: StoreRunOptions): Promise<boolean> {
+  async #openedByPeer(waitMs: number): Promise<boolean> {
     if (!this.#shared) {
       return false;
     }
-    if (runOpts?.callerWaitMs !== undefined && Math.floor(runOpts.callerWaitMs) <= 0) {
-      return false;
-    }
-    const loaded = await this.#shared.run(
-      waitMs,
-      (signal) => this.#shared!.store.load(this.key, signal),
-      runOpts,
-    );
+    const loaded = await this.#shared.run(waitMs, (signal) => this.#shared!.store.load(this.key, signal));
     if (!loaded.ok || !loaded.value) {
       return false;
     }

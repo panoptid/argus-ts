@@ -10,11 +10,14 @@ import {
   DEFAULT_BREAKER_OPEN_DURATION_MS,
   MAX_BREAKER_OPEN_DURATION_MS,
   MemoryBreakerStore,
+  normalizeConfig,
   Reasons,
   ROUTE_EVALUATE,
   type BreakerState,
   type BreakerStore,
 } from '../src/index.js';
+import { RouteBreaker, SharedBreakerStore } from '../src/breaker.js';
+import { createRedactor, SafeLogger } from '../src/redact.js';
 import {
   ACCEPTED_BODY,
   ALLOW_BODY,
@@ -1137,4 +1140,111 @@ test('post-response breaker store waits stay bounded by remaining evalTimeoutMs 
     'addFailure must still complete in background after an HTTP timeout',
   );
   assert.equal(logs.count('warn', 'breaker store failed'), 0, 'healthy store must not enter cooldown on call timeout');
+});
+
+test('a success that runs out of budget during the peer check never clears a breaker opened by a peer', async () => {
+  const clock = new FakeClock();
+  const shared = new MemoryBreakerStore(clock);
+  const key = breakerKey('https://api.panoptid.online', TEST_API_KEY, 'evaluate');
+  const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  await shared.addFailure(key, 60_000); // the success below has a failure streak to clear
+
+  let slow = false;
+  let loadsAfterResponse = 0;
+  let clearFailuresCalls = 0;
+  const store: BreakerStore = {
+    load: async (k) => {
+      if (slow) {
+        await delay(20);
+        loadsAfterResponse += 1;
+      }
+      return shared.load(k);
+    },
+    addFailure: (k, ttlMs) => shared.addFailure(k, ttlMs),
+    clearFailures: (k) => {
+      clearFailuresCalls += 1;
+      return shared.clearFailures(k);
+    },
+    open: (k, state, ttlMs) => shared.open(k, state, ttlMs),
+  };
+
+  // 1. Caller AbortSignal cuts off wait during the 20 ms peer check.
+  const caller = new AbortController();
+  const client = new ArgusClient(
+    { baseUrl: 'https://api.panoptid.online', apiKey: TEST_API_KEY, hmacSecret: TEST_HMAC_SECRET, evalTimeoutMs: 2_000 },
+    {
+      clock,
+      logger: new LogCollector(),
+      breakerStore: store,
+      fetch: async () => {
+        // While this call is in flight, a peer process opens the shared breaker.
+        await shared.open(key, { failures: 5, openUntilMs: clock.now() + 20_000 }, 80_000);
+        slow = true;
+        setTimeout(() => caller.abort(), 5); // the caller stops waiting during the 20 ms peer check
+        return new Response(ALLOW_BODY, { status: 200, headers: { 'Content-Type': 'application/json' } });
+      },
+    },
+  );
+
+  assert.equal((await client.evaluateOtpSend({ ip: TEST_IP }, { signal: caller.signal })).failOpen, false);
+  assert.equal(loadsAfterResponse, 0, 'the caller must not wait for the slow peer check');
+  await delay(60);
+  assert.equal(loadsAfterResponse, 1, 'the peer check must finish in the background');
+  assert.equal(clearFailuresCalls, 0);
+  assert.equal((await shared.load(key)).failures, 5, 'the streak of the peer must survive');
+
+  // 2. evalTimeoutMs budget timer expires during the 25 ms peer check (and when already 0 ms).
+  for (const preSleepMs of [0, 20]) {
+    const clock2 = new FakeClock();
+    const shared2 = new MemoryBreakerStore(clock2);
+    await shared2.addFailure(key, 60_000);
+    let slow2 = false;
+    let loadsAfterResponse2 = 0;
+    let clearFailuresCalls2 = 0;
+    const store2: BreakerStore = {
+      load: async (k) => {
+        if (slow2) {
+          await delay(30);
+          loadsAfterResponse2 += 1;
+        }
+        return shared2.load(k);
+      },
+      addFailure: (k, ttlMs) => shared2.addFailure(k, ttlMs),
+      clearFailures: (k) => {
+        clearFailuresCalls2 += 1;
+        return shared2.clearFailures(k);
+      },
+      open: (k, state, ttlMs) => shared2.open(k, state, ttlMs),
+    };
+    const cfg2 = normalizeConfig({
+      baseUrl: 'https://api.panoptid.online',
+      apiKey: TEST_API_KEY,
+      hmacSecret: TEST_HMAC_SECRET,
+    });
+    const safeLogger2 = new SafeLogger(new LogCollector(), createRedactor([TEST_API_KEY, TEST_HMAC_SECRET]));
+    const breaker2 = new RouteBreaker(
+      ROUTE_EVALUATE,
+      cfg2,
+      new MemoryBreakerStore(clock2),
+      new SharedBreakerStore(store2, clock2, safeLogger2),
+      clock2,
+      safeLogger2,
+    );
+
+    const permit = await breaker2.admit(50, undefined, performance.now() + 8);
+    assert.ok(permit, 'expected closed permit');
+    if (preSleepMs > 0) {
+      await delay(preSleepMs); // exhaust remaining budget to 0 ms before succeeded()
+    }
+    await shared2.open(key, { failures: 5, openUntilMs: clock2.now() + 20_000 }, 80_000);
+    slow2 = true;
+
+    await permit.succeeded();
+    permit.release();
+    assert.equal(loadsAfterResponse2, 0, `caller must not wait past budget (preSleepMs=${preSleepMs})`);
+    await delay(65);
+    assert.equal(loadsAfterResponse2, 1, `peer check must finish in background (preSleepMs=${preSleepMs})`);
+    assert.equal(clearFailuresCalls2, 0);
+    assert.equal((await shared2.load(key)).failures, 5, 'peer streak must survive budget exhaustion');
+  }
 });

@@ -241,6 +241,12 @@ test('createRedactor strips full ANSI escape sequences (CSI/OSC/DCS/8-bit/Fe) be
     ['8-bit OSC-split secret', 's3\x9d0;title\x9ccret', REDACTED],
     ['DCS-split secret', 's3\x1bPdcs payload\x1b\\cret', REDACTED],
     ['2-byte Fe escape / unterminated OSC split secret', 's3\x1b]cret', REDACTED],
+    ['BEL between a word and a phone', 'tel\x07202-555-0100', `tel${REDACTED}`],
+    ['CSI between a word and a phone', 'tel\x1b[31m(202) 555-0100', `tel${REDACTED}`],
+    ['CSI between a word and dashed phone', 'tel\x1b[31m202-555-0100', `tel${REDACTED}`],
+    ['Bidi override between a word and a phone', 'call\u202a202-555-0100', `call${REDACTED}`],
+    ['arg_* token split between a letter and a digit', 'arg_live\x07_abc\x1b[0m0123456789', REDACTED],
+    ['configured secret and BEL-separated phone in same text', 's3\x1b[31mcret tel\x07202-555-0100', `${REDACTED} tel${REDACTED}`],
     ['plain colored text strips SGR cleanly', 'hello \x1b[32mworld\x1b[0m', 'hello world'],
   ];
 
@@ -343,6 +349,7 @@ test('createRedactor runs in linear time on large adversarial inputs', () => {
     ['512KB unterminated CSI flood', '\x1b[0'.repeat(170_000)],
     ['512KB repeated ESC P (unterminated DCS)', '\x1bP'.repeat(256_000)],
     ['512KB repeated 8-bit OSC introducer', '\x9d'.repeat(512_000)],
+    ['1MB letter-CSI-digit boundary flood', 'a\x1b[31m1'.repeat(140_000)],
   ];
 
   for (const [label, payload] of adversarialInputs) {

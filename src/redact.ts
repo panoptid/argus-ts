@@ -9,7 +9,9 @@ const RATE_LIMIT_INTERVAL_MS = 10_000;
 const NUMERIC_REDACT_THRESHOLD = 10_000_000;
 
 const BEARER_PATTERN = /\bBearer\s+[^\s"',;]+/gi;
-const ARGUS_TOKEN_PATTERN = /arg_[A-Za-z0-9_-]{8,}/g;
+// NUL marks where invisible characters were stripped, see `stripInvisible`.
+// eslint-disable-next-line no-control-regex
+const ARGUS_TOKEN_PATTERN = /arg_(?:\0?[A-Za-z0-9_-]){8,}/g;
 // Single linear-time keep-first alternation (no ambiguous nested quantifiers):
 // 1. Keep UUIDs, versioned entity hashes (`v<N>:<64-hex>`), and ISO 8601 dates/datetimes intact.
 // 2. Redact phone-like runs (`+` and 7+ digits with space/dash/paren/dot separators, 8+ formatted
@@ -75,11 +77,27 @@ function truncateClean(text: string, maxChars: number): string {
   return `${text.slice(0, end)}...`;
 }
 
-function stripAnsiEscapes(text: string): string {
+function stripAnsiEscapes(text: string, replacement = ''): string {
   if (text.includes('\x1b') || text.includes('\x9b') || text.includes('\x9d')) {
-    return text.replace(ANSI_ESCAPE_PATTERN, '');
+    return text.replace(ANSI_ESCAPE_PATTERN, replacement);
   }
   return text;
+}
+
+/**
+ * Strips ANSI/VT escapes and control/format characters. Where they stood between a letter and a
+ * digit or `(`, one NUL is left so that a phone number after them still starts on a boundary
+ * (`tel\x07202-555-0100`); the caller removes it.
+ */
+function stripInvisible(text: string): string {
+  const spaced = text.replace(WHITESPACE_CONTROL_CHARS_PATTERN, ' ');
+  const plain = stripAnsiEscapes(spaced, '\0').replace(CONTROL_CHARS_PATTERN, '\0');
+  if (!plain.includes('\0')) {
+    return plain;
+  }
+  return plain.replace(/\0+/g, (run: string, offset: number) =>
+    /[A-Za-z]/.test(plain.charAt(offset - 1)) && /[0-9(]/.test(plain.charAt(offset + run.length)) ? '\0' : '',
+  );
 }
 
 /**
@@ -122,18 +140,23 @@ export function createRedactor(secrets: readonly string[] = [], maxLength = MAX_
     // Strip ANSI/VT escape sequences, normalize ASCII whitespace controls to spaces, and strip
     // remaining C0/C1/Cf controls so secrets, tokens, or phone numbers split by escape codes or
     // invisible control/format characters are caught on pattern matching.
-    const sanitized = stripAnsiEscapes(text)
-      .replace(WHITESPACE_CONTROL_CHARS_PATTERN, ' ')
-      .replace(CONTROL_CHARS_PATTERN, '');
-    if (sanitized !== text) {
-      text = maskConfiguredSecrets(sanitized);
+    const marked = stripInvisible(text);
+    if (marked !== text) {
+      const markedMasked = maskConfiguredSecrets(marked);
+      if (markedMasked.includes('\0')) {
+        const joined = markedMasked.replaceAll('\0', '');
+        const joinedMasked = maskConfiguredSecrets(joined);
+        text = joinedMasked === joined ? markedMasked : joinedMasked;
+      } else {
+        text = markedMasked;
+      }
     }
     text = text.replace(BEARER_PATTERN, `Bearer ${REDACTED}`);
     text = text.replace(ARGUS_TOKEN_PATTERN, REDACTED);
     text = text.replace(PHONE_OR_KEEP_PATTERN, (match, keep: string | undefined) =>
       keep !== undefined ? match : REDACTED,
     );
-    return truncateClean(text, maxLength);
+    return truncateClean(text.replaceAll('\0', ''), maxLength);
   };
 }
 
