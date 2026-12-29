@@ -10,11 +10,14 @@ import {
   DEFAULT_BREAKER_OPEN_DURATION_MS,
   MAX_BREAKER_OPEN_DURATION_MS,
   MemoryBreakerStore,
+  normalizeConfig,
   Reasons,
   ROUTE_EVALUATE,
   type BreakerState,
   type BreakerStore,
 } from '../src/index.js';
+import { RouteBreaker, SharedBreakerStore } from '../src/breaker.js';
+import { createRedactor, SafeLogger } from '../src/redact.js';
 import {
   ACCEPTED_BODY,
   ALLOW_BODY,
@@ -852,4 +855,396 @@ test('half-open probe succeeding after a peer process re-opens the shared breake
   assert.equal(fetchCallsA, 6);
   assert.equal(clearFailuresCalls, 1);
   assert.equal(logsA.count('info', 'circuit breaker closed'), 1);
+});
+
+test('post-await openUntilMs re-check in RouteBreaker.succeeded() suppresses clear when local 429 lands mid-load', async () => {
+  const clock = new FakeClock();
+  const baseStore = new MemoryBreakerStore(clock);
+  let clearFailuresCalls = 0;
+
+  let blockNextLoad = false;
+  let loadBlockedResolve!: () => void;
+  const loadBlockedEntered = new Promise<void>((resolve) => {
+    loadBlockedResolve = resolve;
+  });
+  let releaseBlockedLoad!: () => void;
+  const blockedLoadGate = new Promise<void>((resolve) => {
+    releaseBlockedLoad = resolve;
+  });
+
+  const controlledStore: BreakerStore = {
+    load: async (key) => {
+      // Capture pre-429 snapshot so #openedByPeer() sees an expired openUntilMs when resumed.
+      const snapshot = await baseStore.load(key);
+      if (blockNextLoad) {
+        blockNextLoad = false;
+        loadBlockedResolve();
+        await blockedLoadGate;
+      }
+      return snapshot;
+    },
+    addFailure: (key, ttlMs) => baseStore.addFailure(key, ttlMs),
+    clearFailures: (key) => {
+      clearFailuresCalls += 1;
+      return baseStore.clearFailures(key);
+    },
+    open: (key, state, ttlMs) => baseStore.open(key, state, ttlMs),
+  };
+
+  let fetchCalls = 0;
+  let releaseSlowRegular!: (response: Response) => void;
+  let slowRegularStarted!: () => void;
+  const slowRegularEntered = new Promise<void>((resolve) => {
+    slowRegularStarted = resolve;
+  });
+
+  let releaseProbe1!: (response: Response) => void;
+  let probe1Started!: () => void;
+  const probe1Entered = new Promise<void>((resolve) => {
+    probe1Started = resolve;
+  });
+
+  let releaseProbe2!: (response: Response) => void;
+  let probe2Started!: () => void;
+  const probe2Entered = new Promise<void>((resolve) => {
+    probe2Started = resolve;
+  });
+
+  let defaultStatus = 503;
+  const logs = new LogCollector();
+  const client = new ArgusClient(
+    {
+      baseUrl: 'https://api.panoptid.online',
+      apiKey: TEST_API_KEY,
+      hmacSecret: TEST_HMAC_SECRET,
+      breakerFailureThreshold: 3,
+      breakerOpenDurationMs: DEFAULT_BREAKER_OPEN_DURATION_MS,
+      evalTimeoutMs: 5_000,
+    },
+    {
+      clock,
+      logger: logs,
+      breakerStore: controlledStore,
+      fetch: async () => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          slowRegularStarted();
+          return await new Promise<Response>((resolve) => {
+            releaseSlowRegular = resolve;
+          });
+        }
+        if (fetchCalls === 5) {
+          probe1Started();
+          return await new Promise<Response>((resolve) => {
+            releaseProbe1 = resolve;
+          });
+        }
+        if (fetchCalls === 6) {
+          probe2Started();
+          return await new Promise<Response>((resolve) => {
+            releaseProbe2 = resolve;
+          });
+        }
+        return defaultStatus === 200
+          ? new Response(ALLOW_BODY, { status: 200, headers: { 'Content-Type': 'application/json' } })
+          : new Response('', { status: defaultStatus });
+      },
+    },
+  );
+
+  // 1. Hold a slow regular request in flight while closed, then trip the breaker open with 3x 503.
+  const slowRegularPromise = client.evaluateOtpSend({ ip: TEST_IP });
+  await slowRegularEntered;
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal((await client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, 'http_503');
+  }
+  assert.equal(fetchCalls, 4);
+  assert.equal((await client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, Reasons.BreakerOpen);
+
+  // 2. Open window expires -> half-open probe starts and stays in flight.
+  clock.advance(DEFAULT_BREAKER_OPEN_DURATION_MS);
+  const probe1Promise = client.evaluateOtpSend({ ip: TEST_IP });
+  await probe1Entered;
+  assert.equal(fetchCalls, 5);
+
+  // 3. Probe 1 returns 200 and yields inside #openedByPeer()'s store.load() BEFORE any 429 occurs.
+  blockNextLoad = true;
+  releaseProbe1(new Response(ALLOW_BODY, { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  await loadBlockedEntered;
+
+  // 4. While probe 1 is suspended at `await this.#openedByPeer(...)`, slow regular receives 429 Retry-After: 20,
+  //    opening the local breaker for 20s.
+  releaseSlowRegular(new Response('', { status: 429, headers: { 'Retry-After': '20' } }));
+  assert.equal((await slowRegularPromise).failOpenReason, Reasons.RateLimited);
+
+  // 5. Resume probe 1's stale pre-429 store.load() snapshot: #openedByPeer() returns false, so ONLY the
+  //    post-await local openUntilMs re-check prevents clearing failures and logging recovery.
+  releaseBlockedLoad();
+  assert.equal((await probe1Promise).failOpen, false);
+  assert.equal(clearFailuresCalls, 0, 'post-await re-check must suppress clearFailures after concurrent local 429');
+  assert.equal(logs.count('info', 'circuit breaker closed'), 0);
+
+  // 6. Breaker stays open for the entire 20s Retry-After window, then enters half-open (1 probe only).
+  clock.advance(19_999);
+  assert.equal((await client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, Reasons.BreakerOpen);
+  assert.equal(fetchCalls, 5);
+
+  clock.advance(1);
+  const probe2Promise = client.evaluateOtpSend({ ip: TEST_IP });
+  await probe2Entered;
+  assert.equal(fetchCalls, 6);
+  assert.equal(
+    (await client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason,
+    Reasons.BreakerOpen,
+    'breaker must remain half-open (single probe) rather than fully closed',
+  );
+  assert.equal(fetchCalls, 6);
+
+  // Failing that single probe re-opens immediately; a healthy probe afterward closes cleanly.
+  releaseProbe2(new Response('', { status: 503 }));
+  assert.equal((await probe2Promise).failOpenReason, 'http_503');
+  assert.equal((await client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, Reasons.BreakerOpen);
+
+  defaultStatus = 200;
+  clock.advance(DEFAULT_BREAKER_OPEN_DURATION_MS);
+  const recovered = await client.evaluateOtpSend({ ip: TEST_IP });
+  assert.equal(recovered.failOpen, false);
+  assert.equal(clearFailuresCalls, 1);
+  assert.equal(logs.count('info', 'circuit breaker closed'), 1);
+});
+
+test('post-response breaker store waits stay bounded by remaining evalTimeoutMs budget', async () => {
+  const clock = new FakeClock();
+  const baseStore = new MemoryBreakerStore(clock);
+  const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+  let postResponseDelayMs = 0;
+  let delayNextLoad = false;
+  let clearFailuresCompleted = 0;
+  let addFailureCompleted = 0;
+  const slowHealthyStore: BreakerStore = {
+    load: async (key) => {
+      if (delayNextLoad && postResponseDelayMs > 0) {
+        await delay(postResponseDelayMs);
+      }
+      return baseStore.load(key);
+    },
+    addFailure: async (key, ttlMs) => {
+      if (postResponseDelayMs > 0) {
+        await delay(postResponseDelayMs);
+      }
+      const n = await baseStore.addFailure(key, ttlMs);
+      addFailureCompleted += 1;
+      return n;
+    },
+    clearFailures: async (key) => {
+      if (postResponseDelayMs > 0) {
+        await delay(postResponseDelayMs);
+      }
+      await baseStore.clearFailures(key);
+      clearFailuresCompleted += 1;
+    },
+    open: async (key, state, ttlMs) => {
+      if (postResponseDelayMs > 0) {
+        await delay(postResponseDelayMs);
+      }
+      return baseStore.open(key, state, ttlMs);
+    },
+  };
+
+  let mode: 'fail503' | 'slow200' | 'hang' = 'fail503';
+  const logs = new LogCollector();
+  const evalTimeoutMs = 240;
+  const client = new ArgusClient(
+    {
+      baseUrl: 'https://api.panoptid.online',
+      apiKey: TEST_API_KEY,
+      hmacSecret: TEST_HMAC_SECRET,
+      breakerFailureThreshold: 5,
+      evalTimeoutMs,
+    },
+    {
+      clock,
+      logger: logs,
+      breakerStore: slowHealthyStore,
+      fetch: async (_url, init) => {
+        if (mode === 'fail503') {
+          return new Response('', { status: 503 });
+        }
+        if (mode === 'slow200') {
+          // Arm post-response store latency after admit() so HTTP gets ~185ms (55ms headroom)
+          // and succeeded() faces 2 x 40ms = 80ms of store waits with only ~55ms budget left.
+          delayNextLoad = true;
+          await delay(185);
+          return new Response(ALLOW_BODY, { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')), {
+            once: true,
+          });
+        });
+      },
+    },
+  );
+
+  // 1. Seed a prior failure so the next 200 triggers both #openedByPeer() and clearFailures().
+  assert.equal((await client.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, 'http_503');
+  assert.equal(addFailureCompleted, 1);
+
+  // 2. Recovery call: HTTP 200 finishes with ~55ms budget left while post-response store ops take 40ms + 40ms.
+  //    Caller must return at the evalTimeoutMs deadline (~240ms) BEFORE clearFailures finishes in the background.
+  postResponseDelayMs = 40;
+  mode = 'slow200';
+  const startedRecovery = performance.now();
+  const recovered = await client.evaluateOtpSend({ ip: TEST_IP });
+  const recoveryElapsedMs = performance.now() - startedRecovery;
+  const clearedAtReturn = clearFailuresCompleted;
+
+  assert.equal(recovered.failOpen, false);
+  assert.equal(clearedAtReturn, 0, 'recovery call must return at evalTimeoutMs before slow clearFailures finishes');
+  assert.ok(
+    recoveryElapsedMs < evalTimeoutMs + 40,
+    `recovery call took ${recoveryElapsedMs.toFixed(1)}ms, exceeding evalTimeoutMs=${evalTimeoutMs}ms budget`,
+  );
+
+  // Background clearFailures still completes without falsely putting the healthy 40ms store into cooldown.
+  await delay(90);
+  assert.equal(clearFailuresCompleted, 1, 'clearFailures must complete in background after returning at budget');
+  assert.equal(logs.count('warn', 'breaker store failed'), 0, 'healthy 40ms store must not enter cooldown');
+
+  // 3. Timed-out HTTP call: remaining budget is 0ms when permit.failed() runs, so caller returns right at
+  //    evalTimeoutMs (~240ms) BEFORE shared addFailure finishes, while addFailure completes in the background.
+  delayNextLoad = false;
+  mode = 'hang';
+  const beforeTimeoutFailures = addFailureCompleted;
+  const startedTimeout = performance.now();
+  const timedOut = await client.evaluateOtpSend({ ip: TEST_IP });
+  const timeoutElapsedMs = performance.now() - startedTimeout;
+  const failuresAtReturn = addFailureCompleted;
+
+  assert.equal(timedOut.failOpenReason, Reasons.TransportError);
+  assert.equal(
+    failuresAtReturn,
+    beforeTimeoutFailures,
+    'timed-out call must not block past evalTimeoutMs waiting for post-response addFailure',
+  );
+  assert.ok(
+    timeoutElapsedMs < evalTimeoutMs + 40,
+    `timed-out call took ${timeoutElapsedMs.toFixed(1)}ms, exceeding evalTimeoutMs=${evalTimeoutMs}ms budget`,
+  );
+
+  await delay(90);
+  assert.equal(
+    addFailureCompleted,
+    beforeTimeoutFailures + 1,
+    'addFailure must still complete in background after an HTTP timeout',
+  );
+  assert.equal(logs.count('warn', 'breaker store failed'), 0, 'healthy store must not enter cooldown on call timeout');
+});
+
+test('a success that runs out of budget during the peer check never clears a breaker opened by a peer', async () => {
+  const clock = new FakeClock();
+  const shared = new MemoryBreakerStore(clock);
+  const key = breakerKey('https://api.panoptid.online', TEST_API_KEY, 'evaluate');
+  const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  await shared.addFailure(key, 60_000); // the success below has a failure streak to clear
+
+  let slow = false;
+  let loadsAfterResponse = 0;
+  let clearFailuresCalls = 0;
+  const store: BreakerStore = {
+    load: async (k) => {
+      if (slow) {
+        await delay(20);
+        loadsAfterResponse += 1;
+      }
+      return shared.load(k);
+    },
+    addFailure: (k, ttlMs) => shared.addFailure(k, ttlMs),
+    clearFailures: (k) => {
+      clearFailuresCalls += 1;
+      return shared.clearFailures(k);
+    },
+    open: (k, state, ttlMs) => shared.open(k, state, ttlMs),
+  };
+
+  // 1. Caller AbortSignal cuts off wait during the 20 ms peer check.
+  const caller = new AbortController();
+  const client = new ArgusClient(
+    { baseUrl: 'https://api.panoptid.online', apiKey: TEST_API_KEY, hmacSecret: TEST_HMAC_SECRET, evalTimeoutMs: 2_000 },
+    {
+      clock,
+      logger: new LogCollector(),
+      breakerStore: store,
+      fetch: async () => {
+        // While this call is in flight, a peer process opens the shared breaker.
+        await shared.open(key, { failures: 5, openUntilMs: clock.now() + 20_000 }, 80_000);
+        slow = true;
+        setTimeout(() => caller.abort(), 5); // the caller stops waiting during the 20 ms peer check
+        return new Response(ALLOW_BODY, { status: 200, headers: { 'Content-Type': 'application/json' } });
+      },
+    },
+  );
+
+  assert.equal((await client.evaluateOtpSend({ ip: TEST_IP }, { signal: caller.signal })).failOpen, false);
+  assert.equal(loadsAfterResponse, 0, 'the caller must not wait for the slow peer check');
+  await delay(60);
+  assert.equal(loadsAfterResponse, 1, 'the peer check must finish in the background');
+  assert.equal(clearFailuresCalls, 0);
+  assert.equal((await shared.load(key)).failures, 5, 'the streak of the peer must survive');
+
+  // 2. evalTimeoutMs budget timer expires during the 25 ms peer check (and when already 0 ms).
+  for (const preSleepMs of [0, 20]) {
+    const clock2 = new FakeClock();
+    const shared2 = new MemoryBreakerStore(clock2);
+    await shared2.addFailure(key, 60_000);
+    let slow2 = false;
+    let loadsAfterResponse2 = 0;
+    let clearFailuresCalls2 = 0;
+    const store2: BreakerStore = {
+      load: async (k) => {
+        if (slow2) {
+          await delay(30);
+          loadsAfterResponse2 += 1;
+        }
+        return shared2.load(k);
+      },
+      addFailure: (k, ttlMs) => shared2.addFailure(k, ttlMs),
+      clearFailures: (k) => {
+        clearFailuresCalls2 += 1;
+        return shared2.clearFailures(k);
+      },
+      open: (k, state, ttlMs) => shared2.open(k, state, ttlMs),
+    };
+    const cfg2 = normalizeConfig({
+      baseUrl: 'https://api.panoptid.online',
+      apiKey: TEST_API_KEY,
+      hmacSecret: TEST_HMAC_SECRET,
+    });
+    const safeLogger2 = new SafeLogger(new LogCollector(), createRedactor([TEST_API_KEY, TEST_HMAC_SECRET]));
+    const breaker2 = new RouteBreaker(
+      ROUTE_EVALUATE,
+      cfg2,
+      new MemoryBreakerStore(clock2),
+      new SharedBreakerStore(store2, clock2, safeLogger2),
+      clock2,
+      safeLogger2,
+    );
+
+    const permit = await breaker2.admit(50, undefined, performance.now() + 8);
+    assert.ok(permit, 'expected closed permit');
+    if (preSleepMs > 0) {
+      await delay(preSleepMs); // exhaust remaining budget to 0 ms before succeeded()
+    }
+    await shared2.open(key, { failures: 5, openUntilMs: clock2.now() + 20_000 }, 80_000);
+    slow2 = true;
+
+    await permit.succeeded();
+    permit.release();
+    assert.equal(loadsAfterResponse2, 0, `caller must not wait past budget (preSleepMs=${preSleepMs})`);
+    await delay(65);
+    assert.equal(loadsAfterResponse2, 1, `peer check must finish in background (preSleepMs=${preSleepMs})`);
+    assert.equal(clearFailuresCalls2, 0);
+    assert.equal((await shared2.load(key)).failures, 5, 'peer streak must survive budget exhaustion');
+  }
 });

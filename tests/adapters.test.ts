@@ -441,6 +441,16 @@ test('Express and Fastify adapters safely log/expose extractInput errors, guard 
     assert.equal(f.logs.count('error', 'extractInput threw'), 1);
     assertNoLeaks(f.logs.dump());
 
+    const waitUntil = async (predicate: () => boolean, description: string, timeoutMs = 2_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() >= deadline) {
+          assert.fail(`timed out after ${timeoutMs}ms waiting for: ${description}`);
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+    };
+
     // 3. Express onChallenge calling next() twice or throwing after next(): underlying next() must be called ONCE.
     let challengeNextCalls = 0;
     const challengeNextArgs: unknown[] = [];
@@ -460,7 +470,10 @@ test('Express and Fastify adapters safely log/expose extractInput errors, guard 
         challengeNextArgs.push(err);
       },
     );
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(
+      () => challengeNextCalls >= 1 && f.logs.count('error', 'after next() was already called') >= 1,
+      'Express onChallenge single next() and post-next error log',
+    );
     assert.equal(challengeNextCalls, 1, 'next() must not be double-invoked by double call or throw after next()');
     assert.deepEqual(challengeNextArgs, [undefined]);
     assert.equal(f.logs.count('error', 'after next() was already called'), 1);
@@ -479,7 +492,10 @@ test('Express and Fastify adapters safely log/expose extractInput errors, guard 
         throw new Error(`next boom ${TEST_API_KEY}`);
       },
     );
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(
+      () => syncThrowCalled && f.logs.count('error', 'next() threw synchronously') >= 1,
+      'Express synchronous next() throw log',
+    );
     assert.equal(syncThrowCalled, true);
     assert.equal(f.logs.count('error', 'next() threw synchronously'), 1);
     assertNoLeaks(f.logs.dump());

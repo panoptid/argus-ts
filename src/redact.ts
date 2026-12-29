@@ -9,7 +9,9 @@ const RATE_LIMIT_INTERVAL_MS = 10_000;
 const NUMERIC_REDACT_THRESHOLD = 10_000_000;
 
 const BEARER_PATTERN = /\bBearer\s+[^\s"',;]+/gi;
-const ARGUS_TOKEN_PATTERN = /arg_[A-Za-z0-9_-]{8,}/g;
+// NUL marks where invisible characters were stripped, see `stripInvisible`.
+// eslint-disable-next-line no-control-regex
+const ARGUS_TOKEN_PATTERN = /arg_(?:\0?[A-Za-z0-9_-]){8,}/g;
 // Single linear-time keep-first alternation (no ambiguous nested quantifiers):
 // 1. Keep UUIDs, versioned entity hashes (`v<N>:<64-hex>`), and ISO 8601 dates/datetimes intact.
 // 2. Redact phone-like runs (`+` and 7+ digits with space/dash/paren/dot separators, 8+ formatted
@@ -28,6 +30,12 @@ const PHONE_OR_KEEP_PATTERN = new RegExp(
   `(${KEEP_UUID}|${KEEP_ENTITY_HASH}|${KEEP_ISO_DATETIME})|${PHONE_PLUS}|${PHONE_FORMATTED}|${PHONE_CONTIGUOUS}`,
   'g',
 );
+// Matches ANSI/VT escape sequences: 7-bit/8-bit CSI, OSC, DCS/SOS/PM/APC, and 2-byte Fe escapes.
+// Every character class inside repeated groups is disjoint and excludes ESC/8-bit introducers so
+// scanning runs in linear time even on unterminated adversarial sequences (e.g. repeated ESC ]).
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_PATTERN =
+  /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])|\x9b[0-?]*[ -/]*[@-~]|\x9d[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)/g;
 const WHITESPACE_CONTROL_CHARS_PATTERN = /[\t\n\v\f\r]/g;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F-\u009F\p{Cf}]/gu;
@@ -69,14 +77,37 @@ function truncateClean(text: string, maxChars: number): string {
   return `${text.slice(0, end)}...`;
 }
 
+function stripAnsiEscapes(text: string, replacement = ''): string {
+  if (text.includes('\x1b') || text.includes('\x9b') || text.includes('\x9d')) {
+    return text.replace(ANSI_ESCAPE_PATTERN, replacement);
+  }
+  return text;
+}
+
+/**
+ * Strips ANSI/VT escapes and control/format characters. Where they stood between a letter and a
+ * digit or `(`, one NUL is left so that a phone number after them still starts on a boundary
+ * (`tel\x07202-555-0100`); the caller removes it.
+ */
+function stripInvisible(text: string): string {
+  const spaced = text.replace(WHITESPACE_CONTROL_CHARS_PATTERN, ' ');
+  const plain = stripAnsiEscapes(spaced, '\0').replace(CONTROL_CHARS_PATTERN, '\0');
+  if (!plain.includes('\0')) {
+    return plain;
+  }
+  return plain.replace(/\0+/g, (run: string, offset: number) =>
+    /[A-Za-z]/.test(plain.charAt(offset - 1)) && /[0-9(]/.test(plain.charAt(offset + run.length)) ? '\0' : '',
+  );
+}
+
 /**
  * Returns a pure redactor function whose secret list is captured in a closure,
  * inaccessible to debuggers or object serializers.
  *
  * Masks configured secrets (`apiKey`, `hmacSecret`), Bearer tokens, `arg_*`
  * tokens, and phone-like runs while preserving UUIDs, versioned entity hashes,
- * ISO dates/datetimes, and bare IPv4/IPv6 addresses; strips C0/C1/Cf control
- * characters; bounds length.
+ * ISO dates/datetimes, and bare IPv4/IPv6 addresses; strips ANSI/VT escape
+ * sequences and C0/C1/Cf control characters; bounds length.
  */
 export function createRedactor(secrets: readonly string[] = [], maxLength = MAX_DETAIL_CHARS): Redactor {
   const uniqueSecrets = Array.from(
@@ -93,6 +124,22 @@ export function createRedactor(secrets: readonly string[] = [], maxLength = MAX_
     return out;
   };
 
+  // Matches the secrets with the NUL marks that `stripInvisible` may leave inside them.
+  const splitSecrets =
+    uniqueSecrets.length > 0
+      ? new RegExp(
+          uniqueSecrets
+            .map((secret) =>
+              secret
+                .split('')
+                .map((ch) => ch.replace(/[\\^$.*+?()[\]{}|/-]/, '\\$&'))
+                .join('\0?'),
+            )
+            .join('|'),
+          'g',
+        )
+      : undefined;
+
   return (input: string): string => {
     // Callers pass `err.message` / `err.name`, which JavaScript does not guarantee to be strings.
     let text: string;
@@ -106,18 +153,20 @@ export function createRedactor(secrets: readonly string[] = [], maxLength = MAX_
     }
     // Mask configured secrets before normalizing whitespace so multi-line secrets match verbatim.
     text = maskConfiguredSecrets(text);
-    // Normalize ASCII whitespace controls to spaces and strip remaining C0/C1/Cf controls so tokens
-    // or phone numbers split by invisible control/format characters are caught on pattern matching.
-    const sanitized = text.replace(WHITESPACE_CONTROL_CHARS_PATTERN, ' ').replace(CONTROL_CHARS_PATTERN, '');
-    if (sanitized !== text) {
-      text = maskConfiguredSecrets(sanitized);
+    // Strip ANSI/VT escape sequences, normalize ASCII whitespace controls to spaces, and strip
+    // remaining C0/C1/Cf controls so secrets, tokens, or phone numbers split by escape codes or
+    // invisible control/format characters are caught on pattern matching.
+    text = stripInvisible(text);
+    const joined = text.replaceAll('\0', '');
+    if (splitSecrets && uniqueSecrets.some((secret) => joined.includes(secret))) {
+      text = text.replace(splitSecrets, REDACTED);
     }
     text = text.replace(BEARER_PATTERN, `Bearer ${REDACTED}`);
     text = text.replace(ARGUS_TOKEN_PATTERN, REDACTED);
     text = text.replace(PHONE_OR_KEEP_PATTERN, (match, keep: string | undefined) =>
       keep !== undefined ? match : REDACTED,
     );
-    return truncateClean(text, maxLength);
+    return truncateClean(text.replaceAll('\0', ''), maxLength);
   };
 }
 
@@ -139,11 +188,11 @@ export function redactUrl(raw: string): string {
 }
 
 /**
- * Removes control characters and Unicode formatting characters (e.g., bidi overrides)
- * from untrusted server strings before displaying them in a terminal.
+ * Removes ANSI/VT escape sequences, control characters, and Unicode formatting characters
+ * (e.g., bidi overrides) from untrusted server strings before displaying them in a terminal.
  */
 export function sanitizeTerminalText(input: string, limit = 80): string {
-  const cleaned = input.replace(/\s+/g, ' ').replace(TERMINAL_UNSAFE_PATTERN, '');
+  const cleaned = stripAnsiEscapes(input).replace(/\s+/g, ' ').replace(TERMINAL_UNSAFE_PATTERN, '');
   return truncateClean(cleaned, limit);
 }
 

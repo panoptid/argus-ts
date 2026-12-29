@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { MAX_BREAKER_OPEN_DURATION_MS, type ResolvedConfig } from './config.js';
 import type { SafeLogger } from './redact.js';
 import type { Clock } from './types.js';
@@ -165,6 +166,17 @@ class StoreTimeoutError extends Error {
   }
 }
 
+export interface StoreRunOptions {
+  readonly callerSignal?: AbortSignal;
+  /**
+   * Optional cap (in ms) on how long the caller awaits the store operation (for example the
+   * remaining `evalTimeoutMs` budget). The store operation itself still runs up to `waitMs`
+   * in the background so post-response updates finish without falsely cooling down a healthy
+   * store. When `<= 0`, the operation runs in the background and the caller returns at once.
+   */
+  readonly callerWaitMs?: number;
+}
+
 /**
  * Wraps a custom async `BreakerStore` with:
  * - hard 50ms timeout race (even when the store ignores `AbortSignal`),
@@ -230,8 +242,13 @@ export class SharedBreakerStore {
   async run<T>(
     waitMs: number,
     operation: (signal: AbortSignal) => Promise<T>,
-    callerSignal?: AbortSignal,
+    callerSignalOrOpts?: AbortSignal | StoreRunOptions,
   ): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
+    const callerSignal =
+      callerSignalOrOpts instanceof AbortSignal ? callerSignalOrOpts : callerSignalOrOpts?.callerSignal;
+    const rawCallerWaitMs =
+      callerSignalOrOpts instanceof AbortSignal ? undefined : callerSignalOrOpts?.callerWaitMs;
+
     if (callerSignal?.aborted) {
       return { ok: false, error: callerSignal.reason ?? new StoreTimeoutError() };
     }
@@ -241,6 +258,10 @@ export class SharedBreakerStore {
 
     const clampedWait = Number.isFinite(waitMs) ? waitMs : BREAKER_STORE_TIMEOUT_MS;
     const effectiveWaitMs = Math.max(1, Math.min(clampedWait, BREAKER_STORE_TIMEOUT_MS));
+    const callerBudgetMs =
+      rawCallerWaitMs !== undefined && Number.isFinite(rawCallerWaitMs)
+        ? Math.floor(rawCallerWaitMs)
+        : undefined;
 
     const opController = new AbortController();
     let settled = false;
@@ -291,26 +312,52 @@ export class SharedBreakerStore {
       );
     });
 
-    if (!callerSignal) {
+    if (callerBudgetMs !== undefined && callerBudgetMs <= 0) {
+      return { ok: false, error: new StoreTimeoutError() };
+    }
+
+    const boundedCallerWaitMs =
+      callerBudgetMs !== undefined && callerBudgetMs < effectiveWaitMs ? callerBudgetMs : undefined;
+
+    if (!callerSignal && boundedCallerWaitMs === undefined) {
       return opResultPromise;
     }
 
     let onCallerAbort: (() => void) | undefined;
-    const abortPromise = new Promise<{ ok: false; error: unknown }>((resolve) => {
-      if (callerSignal.aborted) {
+    let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+    const callerRacePromise = new Promise<{ ok: false; error: unknown }>((resolve) => {
+      if (callerSignal?.aborted) {
         resolve({ ok: false, error: callerSignal.reason ?? new StoreTimeoutError() });
         return;
       }
-      onCallerAbort = () => {
-        resolve({ ok: false, error: callerSignal.reason ?? new StoreTimeoutError() });
+      let raceSettled = false;
+      const finishRace = (error: unknown): void => {
+        if (raceSettled) {
+          return;
+        }
+        raceSettled = true;
+        resolve({ ok: false, error });
       };
-      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      if (callerSignal) {
+        onCallerAbort = () => {
+          finishRace(callerSignal.reason ?? new StoreTimeoutError());
+        };
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+      if (boundedCallerWaitMs !== undefined) {
+        budgetTimer = setTimeout(() => {
+          finishRace(new StoreTimeoutError());
+        }, boundedCallerWaitMs);
+      }
     });
 
     try {
-      return await Promise.race([opResultPromise, abortPromise]);
+      return await Promise.race([opResultPromise, callerRacePromise]);
     } finally {
-      if (onCallerAbort) {
+      if (budgetTimer !== undefined) {
+        clearTimeout(budgetTimer);
+      }
+      if (callerSignal && onCallerAbort) {
         callerSignal.removeEventListener('abort', onCallerAbort);
       }
     }
@@ -380,33 +427,40 @@ export class RouteBreaker {
     return state.failures < this.#threshold && nowMs >= state.openUntilMs;
   }
 
-  async admit(waitMs: number, callerSignal?: AbortSignal): Promise<BreakerPermit | undefined> {
+  async admit(waitMs: number, callerSignal?: AbortSignal, deadlineMs?: number): Promise<BreakerPermit | undefined> {
     const nowMs = this.#clock.now();
     const localState = this.#local.loadSync(this.key);
     let failures = localState.failures;
     let openUntilMs = clampOpenUntil(localState.openUntilMs, nowMs);
 
     if (this.#shared && nowMs >= openUntilMs) {
-      const loaded = await this.#shared.run(
-        waitMs,
-        (signal) => this.#shared!.store.load(this.key, signal),
-        callerSignal,
-      );
-      if (loaded.ok && loaded.value) {
-        const remote = loaded.value;
-        if (typeof remote.failures === 'number' && Number.isFinite(remote.failures)) {
-          failures = Math.max(failures, Math.max(0, Math.trunc(remote.failures)));
-        }
-        const remoteOpenUntil = this.#clampRemoteOpenUntil(remote.openUntilMs, nowMs);
+      const admitBudgetMs =
+        deadlineMs !== undefined ? Math.max(0, Math.floor(deadlineMs - performance.now())) : undefined;
+      if (admitBudgetMs === undefined || admitBudgetMs > 0) {
+        const loaded = await this.#shared.run(
+          waitMs,
+          (signal) => this.#shared!.store.load(this.key, signal),
+          {
+            ...(callerSignal !== undefined ? { callerSignal } : {}),
+            ...(admitBudgetMs !== undefined ? { callerWaitMs: admitBudgetMs } : {}),
+          },
+        );
+        if (loaded.ok && loaded.value) {
+          const remote = loaded.value;
+          if (typeof remote.failures === 'number' && Number.isFinite(remote.failures)) {
+            failures = Math.max(failures, Math.max(0, Math.trunc(remote.failures)));
+          }
+          const remoteOpenUntil = this.#clampRemoteOpenUntil(remote.openUntilMs, nowMs);
 
-        if (remoteOpenUntil > openUntilMs) {
-          openUntilMs = remoteOpenUntil;
-          if (openUntilMs > nowMs) {
-            this.#local.openSync(
-              this.key,
-              { failures, openUntilMs },
-              (openUntilMs - nowMs) + BREAKER_FAILURE_WINDOW_MS,
-            );
+          if (remoteOpenUntil > openUntilMs) {
+            openUntilMs = remoteOpenUntil;
+            if (openUntilMs > nowMs) {
+              this.#local.openSync(
+                this.key,
+                { failures, openUntilMs },
+                (openUntilMs - nowMs) + BREAKER_FAILURE_WINDOW_MS,
+              );
+            }
           }
         }
       }
@@ -421,18 +475,39 @@ export class RouteBreaker {
       if (failures > 0) {
         this.#dirty = true;
       }
-      return this.#createPermit(false, waitMs);
+      return this.#createPermit(false, waitMs, callerSignal, deadlineMs);
     }
 
     if (this.#probing) {
       return undefined;
     }
     this.#probing = true;
-    return this.#createPermit(true, waitMs);
+    return this.#createPermit(true, waitMs, callerSignal, deadlineMs);
   }
 
-  #createPermit(probe: boolean, waitMs: number): BreakerPermit {
+  #createPermit(
+    probe: boolean,
+    waitMs: number,
+    callerSignal?: AbortSignal,
+    deadlineMs?: number,
+  ): BreakerPermit {
     let released = false;
+    const postResponseRunOpts = (): StoreRunOptions | undefined => {
+      if (callerSignal?.aborted) {
+        // Return immediately to an aborted caller while letting shared writes finish in the background.
+        return { callerWaitMs: 0 };
+      }
+      const remainingMs =
+        deadlineMs !== undefined ? Math.max(0, Math.floor(deadlineMs - performance.now())) : undefined;
+      if (callerSignal === undefined && remainingMs === undefined) {
+        return undefined;
+      }
+      return {
+        ...(callerSignal !== undefined ? { callerSignal } : {}),
+        ...(remainingMs !== undefined ? { callerWaitMs: remainingMs } : {}),
+      };
+    };
+
     return {
       probe,
       succeeded: async () => {
@@ -442,32 +517,15 @@ export class RouteBreaker {
         if (!probe && !this.#dirty) {
           return;
         }
-        if (await this.#openedByPeer(waitMs)) {
-          this.#dirty = true;
-          return;
-        }
-        // Re-check local state after awaiting the shared store in case a concurrent
-        // in-process failure or HTTP 429 opened the breaker while we yielded.
-        if (this.#clock.now() < this.#local.loadSync(this.key).openUntilMs) {
-          this.#dirty = true;
-          return;
-        }
-        this.#dirty = false;
-        this.#local.clearFailuresSync(this.key);
-        this.#local.clearFailuresSync(this.#rejectionsKey);
-        if (this.#shared) {
-          await this.#shared.run(waitMs, (signal) => this.#shared!.store.clearFailures(this.key, signal));
-        }
-        if (probe) {
-          this.#logger.log('info', 'argus: circuit breaker closed, the endpoint has recovered', {
-            op: this.route,
-          });
-        }
+        // Ask the shared store, then clear, as one sequence that always runs to its end: only the
+        // caller's wait is bounded. Giving up on the peer check instead would treat "unknown" as
+        // "not open" and wipe the failure streak of a breaker that a peer has just opened.
+        await this.#withinBudget(this.#recover(probe, waitMs), postResponseRunOpts());
       },
       failed: async () => {
         this.#dirty = true;
         if (probe) {
-          await this.#openBoth(this.#openDurationMs, this.#threshold, waitMs);
+          await this.#openBoth(this.#openDurationMs, this.#threshold, waitMs, postResponseRunOpts());
           return;
         }
         const sinceMs = this.#clock.now();
@@ -478,18 +536,22 @@ export class RouteBreaker {
         if (!this.#shared) {
           return;
         }
-        await this.#shared.run(waitMs, async (signal) => {
-          const sharedFailures = await this.#shared!.store.addFailure(this.key, BREAKER_FAILURE_WINDOW_MS, signal);
-          if (sharedFailures !== this.#threshold || signal.aborted) {
-            return;
-          }
-          this.#openLocally(sinceMs, this.#openDurationMs, sharedFailures);
-          const state: BreakerState = {
-            failures: this.#threshold,
-            openUntilMs: sinceMs + this.#openDurationMs,
-          };
-          await this.#shared!.store.open(this.key, state, this.#openDurationMs + BREAKER_FAILURE_WINDOW_MS, signal);
-        });
+        await this.#shared.run(
+          waitMs,
+          async (signal) => {
+            const sharedFailures = await this.#shared!.store.addFailure(this.key, BREAKER_FAILURE_WINDOW_MS, signal);
+            if (sharedFailures !== this.#threshold || signal.aborted) {
+              return;
+            }
+            this.#openLocally(sinceMs, this.#openDurationMs, sharedFailures);
+            const state: BreakerState = {
+              failures: this.#threshold,
+              openUntilMs: sinceMs + this.#openDurationMs,
+            };
+            await this.#shared!.store.open(this.key, state, this.#openDurationMs + BREAKER_FAILURE_WINDOW_MS, signal);
+          },
+          postResponseRunOpts(),
+        );
       },
       rejected: async () => {
         this.#dirty = true;
@@ -497,11 +559,11 @@ export class RouteBreaker {
         if (!probe && count < this.#misconfiguredThreshold) {
           return false;
         }
-        await this.#openBoth(this.#openDurationMs, 0, waitMs);
+        await this.#openBoth(this.#openDurationMs, 0, waitMs, postResponseRunOpts());
         return true;
       },
       open: async (durationMs: number, failures = 0) => {
-        await this.#openBoth(durationMs, failures, waitMs);
+        await this.#openBoth(durationMs, failures, waitMs, postResponseRunOpts());
       },
       release: () => {
         if (probe && !released) {
@@ -537,6 +599,61 @@ export class RouteBreaker {
     return clampOpenUntil(rawRemoteOpenUntil, nowMs);
   }
 
+  async #recover(probe: boolean, waitMs: number): Promise<void> {
+    if (await this.#openedByPeer(waitMs)) {
+      this.#dirty = true;
+      return;
+    }
+    // Re-check local state after awaiting the shared store in case a concurrent
+    // in-process failure or HTTP 429 opened the breaker while we yielded.
+    if (this.#clock.now() < this.#local.loadSync(this.key).openUntilMs) {
+      this.#dirty = true;
+      return;
+    }
+    this.#dirty = false;
+    this.#local.clearFailuresSync(this.key);
+    this.#local.clearFailuresSync(this.#rejectionsKey);
+    if (this.#shared) {
+      await this.#shared.run(waitMs, (signal) => this.#shared!.store.clearFailures(this.key, signal));
+    }
+    if (probe) {
+      this.#logger.log('info', 'argus: circuit breaker closed, the endpoint has recovered', {
+        op: this.route,
+      });
+    }
+  }
+
+  /** Awaits `work` for at most the caller's remaining budget; `work` itself keeps running. */
+  async #withinBudget(work: Promise<void>, opts?: StoreRunOptions): Promise<void> {
+    work.catch(() => {});
+    if (!this.#shared || !opts) {
+      return work;
+    }
+    const { callerSignal, callerWaitMs } = opts;
+    if (callerSignal?.aborted || (callerWaitMs !== undefined && callerWaitMs <= 0)) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const cutoff = new Promise<void>((resolve) => {
+      if (callerWaitMs !== undefined) {
+        timer = setTimeout(resolve, callerWaitMs);
+      }
+      if (callerSignal) {
+        onAbort = () => resolve();
+        callerSignal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+    try {
+      await Promise.race([work, cutoff]);
+    } finally {
+      clearTimeout(timer);
+      if (callerSignal && onAbort) {
+        callerSignal.removeEventListener('abort', onAbort);
+      }
+    }
+  }
+
   /**
    * Checks whether a peer process has opened the shared breaker while this call
    * was in flight, and mirrors any active open window into the local store.
@@ -568,7 +685,7 @@ export class RouteBreaker {
     return true;
   }
 
-  async #openBoth(durationMs: number, failures: number, waitMs: number): Promise<void> {
+  async #openBoth(durationMs: number, failures: number, waitMs: number, runOpts?: StoreRunOptions): Promise<void> {
     const sinceMs = this.#clock.now();
     this.#openLocally(sinceMs, durationMs, failures);
     if (this.#shared) {
@@ -576,8 +693,10 @@ export class RouteBreaker {
         failures: this.#threshold,
         openUntilMs: sinceMs + durationMs,
       };
-      await this.#shared.run(waitMs, (signal) =>
-        this.#shared!.store.open(this.key, state, durationMs + BREAKER_FAILURE_WINDOW_MS, signal),
+      await this.#shared.run(
+        waitMs,
+        (signal) => this.#shared!.store.open(this.key, state, durationMs + BREAKER_FAILURE_WINDOW_MS, signal),
+        runOpts,
       );
     }
     this.#dirty = true;

@@ -9,17 +9,30 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
-- Widened log and error redaction to mask formatted phone numbers (including dot-separated
-  `+`-prefixed numbers while keeping bare IPv4/IPv6 addresses, UUIDs, versioned entity
-  hashes, and ISO dates/datetimes intact), underscore-adjacent `arg_*` tokens, C1 and
-  Unicode format (`Cf`) control characters, and finite numeric log context values with
-  magnitude `>= 1e7`.
+- Widened log and error redaction to strip full ANSI/VT escape sequences (7-bit/8-bit CSI,
+  OSC, DCS/SOS/PM/APC, and 2-byte Fe escapes) in linear time before secret/token/phone
+  matching (so secrets, tokens, and phone numbers split by ANSI color codes are masked),
+  along with formatted phone numbers (including dot-separated `+`-prefixed numbers while
+  keeping bare IPv4/IPv6 addresses, UUIDs, versioned entity hashes, and ISO dates/datetimes
+  intact), underscore-adjacent `arg_*` tokens, C1 and Unicode format (`Cf`) control
+  characters, and finite numeric log context values with magnitude `>= 1e7`.
+- Updated `argus-doctor` to record HTTP status codes on probe samples and emit
+  `network: warn` (reporting the last HTTP status) instead of `network: ok` when no probe
+  returns `2xx` or `401`.
+- Updated `SECURITY.md` supported versions table for `2.x` (with a repository hygiene test
+  verifying alignment with `package.json`), aligned the `README.md` timeout table with
+  `argus-doctor`'s `max(1000, 2 * evalTimeoutMs)` events floor, and clarified other-4xx
+  circuit-breaker behavior in `README.md`.
 
 ### Fixed
 
 - Ignored in-flight HTTP successes arriving while a route circuit breaker is actively open
   (locally or in a shared `BreakerStore`, for both regular and half-open probe permits) so
   stale responses cannot clear failure streaks or bypass half-open probing.
+- Bounded post-response shared `BreakerStore` waits to the remaining call timeout budget
+  (`evalTimeoutMs` / `eventsTimeoutMs` / `netIntelTimeoutMs`) so a slow shared store cannot
+  push recovery or failure calls past the configured timeout while still completing writes
+  in the background without falsely cooling down healthy stores.
 - Updated `README.md` `argus-doctor` examples to use the scoped
   `npx --package=@panoptid/argus argus-doctor` invocation (with `--yes` in the CI example)
   and added a repository hygiene guard preventing unscoped `npx` invocations.

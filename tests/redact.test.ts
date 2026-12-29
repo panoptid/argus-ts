@@ -178,10 +178,10 @@ test('sanitizeTerminalText strips ANSI escapes and Unicode bidi overrides', () =
   const clean = sanitizeTerminalText(dirty, 80);
   assert.equal(clean.includes('\u001b'), false);
   assert.equal(clean.includes('\u0007'), false);
+  assert.equal(clean.includes(']0;owned'), false);
   assert.equal(clean.includes('\u202e'), false);
   assert.equal(clean.includes('\n'), false);
-  assert.ok(clean.includes('Example'));
-  assert.ok(clean.includes('Networks Next'));
+  assert.equal(clean, 'Example Networks Next');
 });
 
 test('createRedactor masks formatted phones, dot-separated + phones, underscore arg_* tokens, and C1/Cf split tokens', () => {
@@ -208,7 +208,7 @@ test('createRedactor masks formatted phones, dot-separated + phones, underscore 
     ['Bidi/Cf-split phone', '+7\u202E999\u200B1234567', REDACTED],
     ['C1-split phone', '+7\u009B9991234567', REDACTED],
     ['Cf-split configured secret', 'my_secret_\u200Bvalue', REDACTED],
-    ['C1 and Bidi control stripping', 'bidi \u202E\u009B31mtest', 'bidi 31mtest'],
+    ['C1 and Bidi control stripping', 'bidi \u202E\u009B31mtest', 'bidi test'],
   ];
 
   for (const [label, input, expected] of mustRedactCases) {
@@ -224,6 +224,37 @@ test('createRedactor masks formatted phones, dot-separated + phones, underscore 
     redactUrl('https://example.com/arg_live_\u200B0123456789abcdef'),
     `https://example.com/${REDACTED}`,
   );
+});
+
+test('createRedactor strips full ANSI escape sequences (CSI/OSC/DCS/8-bit/Fe) before masking secrets, tokens, and phones', () => {
+  const redact = createRedactor([TEST_API_KEY, TEST_HMAC_SECRET, 's3cret'], 512);
+
+  const cases: readonly [string, string, string][] = [
+    ['CSI-split secret', 's3\x1b[31mcret', REDACTED],
+    ['CSI-split E.164 phone', '+1202\x1b[31m5550100', REDACTED],
+    ['CSI-split formatted phone', 'call \x1b[1;31m+1 (415) \x1b[0m555-2671 now', `call ${REDACTED} now`],
+    ['CSI-split arg_* token (middle)', 'token arg_live_\x1b[31m0123456789abcdef', `token ${REDACTED}`],
+    ['CSI-split arg_* token (tail, no suffix leak)', 'token arg_live_0123456789\x1b[31mabcdef', `token ${REDACTED}`],
+    ['OSC BEL-split secret', 's3\x1b]0;window title\x07cret', REDACTED],
+    ['OSC ST-split secret', 's3\x1b]0;window title\x1b\\cret', REDACTED],
+    ['8-bit CSI-split phone', '+1202\x9b31m5550100', REDACTED],
+    ['8-bit OSC-split secret', 's3\x9d0;title\x9ccret', REDACTED],
+    ['DCS-split secret', 's3\x1bPdcs payload\x1b\\cret', REDACTED],
+    ['2-byte Fe escape / unterminated OSC split secret', 's3\x1b]cret', REDACTED],
+    ['BEL between a word and a phone', 'tel\x07202-555-0100', `tel${REDACTED}`],
+    ['CSI between a word and a phone', 'tel\x1b[31m(202) 555-0100', `tel${REDACTED}`],
+    ['CSI between a word and dashed phone', 'tel\x1b[31m202-555-0100', `tel${REDACTED}`],
+    ['Bidi override between a word and a phone', 'call\u202a202-555-0100', `call${REDACTED}`],
+    ['arg_* token split between a letter and a digit', 'arg_live\x07_abc\x1b[0m0123456789', REDACTED],
+    ['configured secret and BEL-separated phone in same text', 's3\x1b[31mcret tel\x07202-555-0100', `${REDACTED} tel${REDACTED}`],
+    ['NUL between a letter and a digit of a secret', 's\x003cret', REDACTED],
+    ['secret split between a letter and a digit, and a phone after a word', 's\x073cret tel\x07202-555-0100', `${REDACTED} tel${REDACTED}`],
+    ['plain colored text strips SGR cleanly', 'hello \x1b[32mworld\x1b[0m', 'hello world'],
+  ];
+
+  for (const [label, input, expected] of cases) {
+    assert.equal(redact(input), expected, label);
+  }
 });
 
 test('createRedactor preserves IPv4/IPv6, ISO timestamps, ruleset versions, UUIDs, entity hashes, host:port, and durations', () => {
@@ -315,6 +346,12 @@ test('createRedactor runs in linear time on large adversarial inputs', () => {
     ['512KB open-paren flood', `${'('.repeat(250_000)}12345)`],
     ['1MB versioned-hash near-miss', `v${'1'.repeat(1_000_000)}`],
     ['1MB alternating digits and spaces', '1 '.repeat(500_000)],
+    ['512KB repeated ESC ] (unterminated OSC)', '\x1b]'.repeat(256_000)],
+    ['512KB repeated ESC ] + text', '\x1b]a'.repeat(170_000)],
+    ['512KB unterminated CSI flood', '\x1b[0'.repeat(170_000)],
+    ['512KB repeated ESC P (unterminated DCS)', '\x1bP'.repeat(256_000)],
+    ['512KB repeated 8-bit OSC introducer', '\x9d'.repeat(512_000)],
+    ['1MB letter-CSI-digit boundary flood', 'a\x1b[31m1'.repeat(140_000)],
   ];
 
   for (const [label, payload] of adversarialInputs) {
