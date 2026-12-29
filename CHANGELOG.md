@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-29
+
 ### Changed
 
 - **Breaking (`argus-doctor --json` CLI output):** Standardized `argus-doctor --json` to the
@@ -119,6 +121,7 @@ First public release of `@panoptid/argus`.
   timeout recommendations, `/v1/netintel/8.8.8.8` API key check, and clock skew checks
   with `--no-network` and `--json` support.
 
-[Unreleased]: https://github.com/panoptid/argus-ts/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/panoptid/argus-ts/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/panoptid/argus-ts/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/panoptid/argus-ts/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/panoptid/argus-ts/releases/tag/v1.0.0
