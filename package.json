@@ -1,6 +1,6 @@
 {
   "name": "@panoptid/argus",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Official zero-dependency TypeScript / Node.js & Bun SDK for PanoptID Argus antifraud API",
   "license": "MIT",
   "author": "PanoptID",
