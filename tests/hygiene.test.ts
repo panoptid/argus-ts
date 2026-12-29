@@ -15,6 +15,7 @@ const IPV6_REGEX = /[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){1,6}:(?:(?:[0-9]{1,3}\.){3}[
 const URL_REGEX = /\b(?:https?|ftp):\/\/[^\s"'<>`\\)]+/g;
 const HOME_PATH_REGEX = /(?:^|[\s"'=(`])\/(?:root|home|Users)\//;
 const PRIVATE_KEY_REGEX = /-----BEGIN [A-Z ]*PRIVATE/;
+const UNSCOPED_NPX_DOCTOR_REGEX = /\bnpx\s+(?:(?:--yes|-y)\s+)?argus-doctor\b/;
 
 const ALLOWED_HOSTS = new Set([
   'api.panoptid.online',
@@ -98,6 +99,11 @@ test('repository hygiene: no private paths, no non-doc IPs, no private keys, all
     const homeMatch = HOME_PATH_REGEX.exec(text);
     assert.equal(homeMatch, null, `${rel} contains private home path: ${homeMatch?.[0]}`);
     assert.equal(PRIVATE_KEY_REGEX.test(text), false, `${rel} contains private key marker`);
+    assert.equal(
+      UNSCOPED_NPX_DOCTOR_REGEX.test(text),
+      false,
+      `${rel} uses an unscoped npx invocation of argus-doctor; specify --package=@panoptid/argus`,
+    );
 
     for (const match of text.matchAll(IPV4_REGEX)) {
       const candidate = match[0];

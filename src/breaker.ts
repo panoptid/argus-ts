@@ -460,6 +460,9 @@ export class RouteBreaker {
     return {
       probe,
       succeeded: async () => {
+        if (this.#clock.now() < this.#local.loadSync(this.key).openUntilMs) {
+          return;
+        }
         const wasDirty = this.#dirty;
         this.#dirty = false;
         if (probe || wasDirty) {

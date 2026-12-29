@@ -6,12 +6,31 @@ export const REDACTED = '***REDACTED***';
 const MAX_DETAIL_CHARS = 256;
 const MAX_URL_CHARS = 200;
 const RATE_LIMIT_INTERVAL_MS = 10_000;
+const NUMERIC_REDACT_THRESHOLD = 10_000_000;
 
 const BEARER_PATTERN = /\bBearer\s+[^\s"',;]+/gi;
-const ARGUS_TOKEN_PATTERN = /\barg_[A-Za-z0-9_-]{6,}/g;
-const LONG_DIGITS_PATTERN = /(?<![0-9A-Za-z-])\+?[0-9]{8,}(?![0-9A-Za-z])/g;
+const ARGUS_TOKEN_PATTERN = /arg_[A-Za-z0-9_-]{8,}/g;
+// Single linear-time keep-first alternation (no ambiguous nested quantifiers):
+// 1. Keep UUIDs, versioned entity hashes (`v<N>:<64-hex>`), and ISO 8601 dates/datetimes intact.
+// 2. Redact phone-like runs (`+` and 7+ digits with space/dash/paren/dot separators, 8+ formatted
+//    digits without dots, or 8+ contiguous digits) so bare IPv4 addresses and dotted versions
+//    are never over-redacted.
+const KEEP_UUID =
+  '(?<![0-9A-Za-z])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9A-Za-z])';
+const KEEP_ENTITY_HASH = '(?<![0-9A-Za-z])v[1-9][0-9]*:[0-9a-f]{64}(?![0-9A-Za-z])';
+const KEEP_ISO_DATETIME =
+  '(?<![0-9])[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])(?:[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?(?:[Zz]|[+-][0-9]{2}:?[0-9]{2})?)?(?![0-9])';
+const PHONE_PLUS = '\\+\\(?[0-9](?:[ \\u00A0\\-\\u2010-\\u2015.()]{0,3}[0-9]){6,}';
+const PHONE_FORMATTED =
+  '(?<![0-9A-Za-z\\-\\u2010-\\u2015])(?:\\((?=[0-9]{1,5}\\)))?[0-9](?:[ \\u00A0\\-\\u2010-\\u2015()]{0,3}[0-9]){7,}';
+const PHONE_CONTIGUOUS = '[0-9]{8,}';
+const PHONE_OR_KEEP_PATTERN = new RegExp(
+  `(${KEEP_UUID}|${KEEP_ENTITY_HASH}|${KEEP_ISO_DATETIME})|${PHONE_PLUS}|${PHONE_FORMATTED}|${PHONE_CONTIGUOUS}`,
+  'g',
+);
+const WHITESPACE_CONTROL_CHARS_PATTERN = /[\t\n\v\f\r]/g;
 // eslint-disable-next-line no-control-regex
-const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F]/g;
+const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F-\u009F\p{Cf}]/gu;
 // eslint-disable-next-line no-control-regex
 const URL_CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F-\u009F]/g;
 const URL_BIDI_AND_FORMAT_PATTERN = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\p{Cf}]/gu;
@@ -55,30 +74,49 @@ function truncateClean(text: string, maxChars: number): string {
  * inaccessible to debuggers or object serializers.
  *
  * Masks configured secrets (`apiKey`, `hmacSecret`), Bearer tokens, `arg_*`
- * tokens, and 8+ digit phone-like runs; replaces control characters; bounds length.
+ * tokens, and phone-like runs while preserving UUIDs, versioned entity hashes,
+ * ISO dates/datetimes, and bare IPv4/IPv6 addresses; strips C0/C1/Cf control
+ * characters; bounds length.
  */
 export function createRedactor(secrets: readonly string[] = [], maxLength = MAX_DETAIL_CHARS): Redactor {
   const uniqueSecrets = Array.from(
     new Set(secrets.filter((secret): secret is string => typeof secret === 'string' && secret.length > 0)),
   ).sort((a, b) => b.length - a.length);
 
+  const maskConfiguredSecrets = (value: string): string => {
+    let out = value;
+    for (const secret of uniqueSecrets) {
+      if (out.includes(secret)) {
+        out = out.split(secret).join(REDACTED);
+      }
+    }
+    return out;
+  };
+
   return (input: string): string => {
     // Callers pass `err.message` / `err.name`, which JavaScript does not guarantee to be strings.
     let text: string;
     try {
+      if (typeof input === 'number') {
+        return Number.isFinite(input) && Math.abs(input) >= NUMERIC_REDACT_THRESHOLD ? REDACTED : String(input);
+      }
       text = typeof input === 'string' ? input : String(input);
     } catch {
       return '[unserializable]';
     }
-    for (const secret of uniqueSecrets) {
-      if (text.includes(secret)) {
-        text = text.split(secret).join(REDACTED);
-      }
+    // Mask configured secrets before normalizing whitespace so multi-line secrets match verbatim.
+    text = maskConfiguredSecrets(text);
+    // Normalize ASCII whitespace controls to spaces and strip remaining C0/C1/Cf controls so tokens
+    // or phone numbers split by invisible control/format characters are caught on pattern matching.
+    const sanitized = text.replace(WHITESPACE_CONTROL_CHARS_PATTERN, ' ').replace(CONTROL_CHARS_PATTERN, '');
+    if (sanitized !== text) {
+      text = maskConfiguredSecrets(sanitized);
     }
     text = text.replace(BEARER_PATTERN, `Bearer ${REDACTED}`);
     text = text.replace(ARGUS_TOKEN_PATTERN, REDACTED);
-    text = text.replace(LONG_DIGITS_PATTERN, REDACTED);
-    text = text.replace(CONTROL_CHARS_PATTERN, ' ');
+    text = text.replace(PHONE_OR_KEEP_PATTERN, (match, keep: string | undefined) =>
+      keep !== undefined ? match : REDACTED,
+    );
     return truncateClean(text, maxLength);
   };
 }
@@ -113,7 +151,10 @@ function redactValue(value: unknown, redact: Redactor, depth: number): unknown {
   if (typeof value === 'string') {
     return redact(value);
   }
-  if (typeof value === 'number' || typeof value === 'boolean' || value === null || value === undefined) {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && Math.abs(value) >= NUMERIC_REDACT_THRESHOLD ? REDACTED : value;
+  }
+  if (typeof value === 'boolean' || value === null || value === undefined) {
     return value;
   }
   if (value instanceof Date) {
