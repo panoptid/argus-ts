@@ -124,6 +124,22 @@ export function createRedactor(secrets: readonly string[] = [], maxLength = MAX_
     return out;
   };
 
+  // Matches the secrets with the NUL marks that `stripInvisible` may leave inside them.
+  const splitSecrets =
+    uniqueSecrets.length > 0
+      ? new RegExp(
+          uniqueSecrets
+            .map((secret) =>
+              secret
+                .split('')
+                .map((ch) => ch.replace(/[\\^$.*+?()[\]{}|/-]/, '\\$&'))
+                .join('\0?'),
+            )
+            .join('|'),
+          'g',
+        )
+      : undefined;
+
   return (input: string): string => {
     // Callers pass `err.message` / `err.name`, which JavaScript does not guarantee to be strings.
     let text: string;
@@ -140,16 +156,10 @@ export function createRedactor(secrets: readonly string[] = [], maxLength = MAX_
     // Strip ANSI/VT escape sequences, normalize ASCII whitespace controls to spaces, and strip
     // remaining C0/C1/Cf controls so secrets, tokens, or phone numbers split by escape codes or
     // invisible control/format characters are caught on pattern matching.
-    const marked = stripInvisible(text);
-    if (marked !== text) {
-      const markedMasked = maskConfiguredSecrets(marked);
-      if (markedMasked.includes('\0')) {
-        const joined = markedMasked.replaceAll('\0', '');
-        const joinedMasked = maskConfiguredSecrets(joined);
-        text = joinedMasked === joined ? markedMasked : joinedMasked;
-      } else {
-        text = markedMasked;
-      }
+    text = stripInvisible(text);
+    const joined = text.replaceAll('\0', '');
+    if (splitSecrets && uniqueSecrets.some((secret) => joined.includes(secret))) {
+      text = text.replace(splitSecrets, REDACTED);
     }
     text = text.replace(BEARER_PATTERN, `Bearer ${REDACTED}`);
     text = text.replace(ARGUS_TOKEN_PATTERN, REDACTED);

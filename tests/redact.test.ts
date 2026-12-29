@@ -247,6 +247,8 @@ test('createRedactor strips full ANSI escape sequences (CSI/OSC/DCS/8-bit/Fe) be
     ['Bidi override between a word and a phone', 'call\u202a202-555-0100', `call${REDACTED}`],
     ['arg_* token split between a letter and a digit', 'arg_live\x07_abc\x1b[0m0123456789', REDACTED],
     ['configured secret and BEL-separated phone in same text', 's3\x1b[31mcret tel\x07202-555-0100', `${REDACTED} tel${REDACTED}`],
+    ['NUL between a letter and a digit of a secret', 's\x003cret', REDACTED],
+    ['secret split between a letter and a digit, and a phone after a word', 's\x073cret tel\x07202-555-0100', `${REDACTED} tel${REDACTED}`],
     ['plain colored text strips SGR cleanly', 'hello \x1b[32mworld\x1b[0m', 'hello world'],
   ];
 
