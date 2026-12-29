@@ -7,6 +7,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- Widened log and error redaction to mask formatted phone numbers (including dot-separated
+  `+`-prefixed numbers while keeping bare IPv4/IPv6 addresses, UUIDs, versioned entity
+  hashes, and ISO dates/datetimes intact), underscore-adjacent `arg_*` tokens, C1 and
+  Unicode format (`Cf`) control characters, and finite numeric log context values with
+  magnitude `>= 1e7`.
+
+### Fixed
+
+- Ignored in-flight HTTP successes arriving while a route circuit breaker is actively open
+  (locally or in a shared `BreakerStore`, for both regular and half-open probe permits) so
+  stale responses cannot clear failure streaks or bypass half-open probing.
+- Updated `README.md` `argus-doctor` examples to use the scoped
+  `npx --package=@panoptid/argus argus-doctor` invocation (with `--yes` in the CI example)
+  and added a repository hygiene guard preventing unscoped `npx` invocations.
+
 ## [2.0.0] - 2026-12-29
 
 ### Changed

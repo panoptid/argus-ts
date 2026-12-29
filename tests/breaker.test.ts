@@ -226,7 +226,8 @@ test('store-read open period is capped at 1 hour to protect against corrupt cach
     const recovered = await f2.client.evaluateOtpSend({ ip: TEST_IP });
     assert.equal(recovered.failOpen, false);
     assert.equal(f2.server.count, 1);
-    assert.equal(fixedLoadCalls, 2);
+    // 1 initial load (t=0) + 1 admit probe load (t=1h) + 1 pre-clear peer check in succeeded().
+    assert.equal(fixedLoadCalls, 3);
     assert.equal(clearCalls, 1);
     assert.equal(f2.logs.count('info', 'circuit breaker closed'), 1);
 
@@ -710,4 +711,145 @@ test('half-open probe succeeding after concurrent 429 re-opens breaker keeps bre
   assert.equal(fetchCalls, 7);
   assert.equal(clearFailuresCalls, 1);
   assert.equal(logs.count('info', 'circuit breaker closed'), 1);
+});
+
+test('half-open probe succeeding after a peer process re-opens the shared breaker does not clear shared failures', async () => {
+  const clock = new FakeClock();
+  const baseStore = new MemoryBreakerStore(clock);
+  let clearFailuresCalls = 0;
+  const sharedStore: BreakerStore = {
+    load: (key) => baseStore.load(key),
+    addFailure: (key, ttlMs) => baseStore.addFailure(key, ttlMs),
+    clearFailures: (key) => {
+      clearFailuresCalls += 1;
+      return baseStore.clearFailures(key);
+    },
+    open: (key, state, ttlMs) => baseStore.open(key, state, ttlMs),
+  };
+
+  let fetchCallsA = 0;
+  let releaseProbeA1!: (response: Response) => void;
+  let probeA1Started!: () => void;
+  const probeA1Entered = new Promise<void>((resolve) => {
+    probeA1Started = resolve;
+  });
+
+  let releaseProbeA2!: (response: Response) => void;
+  let probeA2Started!: () => void;
+  const probeA2Entered = new Promise<void>((resolve) => {
+    probeA2Started = resolve;
+  });
+
+  let statusA = 503;
+  const logsA = new LogCollector();
+  const processA = new ArgusClient(
+    {
+      baseUrl: 'https://api.panoptid.online',
+      apiKey: TEST_API_KEY,
+      hmacSecret: TEST_HMAC_SECRET,
+      breakerFailureThreshold: 3,
+      breakerOpenDurationMs: DEFAULT_BREAKER_OPEN_DURATION_MS,
+      evalTimeoutMs: 5_000,
+    },
+    {
+      clock,
+      logger: logsA,
+      breakerStore: sharedStore,
+      fetch: async () => {
+        fetchCallsA += 1;
+        if (fetchCallsA === 4) {
+          probeA1Started();
+          return await new Promise<Response>((resolve) => {
+            releaseProbeA1 = resolve;
+          });
+        }
+        if (fetchCallsA === 5) {
+          probeA2Started();
+          return await new Promise<Response>((resolve) => {
+            releaseProbeA2 = resolve;
+          });
+        }
+        return statusA === 200
+          ? new Response(ALLOW_BODY, { status: 200, headers: { 'Content-Type': 'application/json' } })
+          : new Response('', { status: statusA });
+      },
+    },
+  );
+
+  let fetchCallsB = 0;
+  const processB = new ArgusClient(
+    {
+      baseUrl: 'https://api.panoptid.online',
+      apiKey: TEST_API_KEY,
+      hmacSecret: TEST_HMAC_SECRET,
+      breakerFailureThreshold: 3,
+      breakerOpenDurationMs: DEFAULT_BREAKER_OPEN_DURATION_MS,
+      evalTimeoutMs: 5_000,
+    },
+    {
+      clock,
+      logger: new LogCollector(),
+      breakerStore: sharedStore,
+      fetch: async () => {
+        fetchCallsB += 1;
+        return new Response('', { status: 429, headers: { 'Retry-After': '30' } });
+      },
+    },
+  );
+
+  // 1. Process A opens the shared breaker with 3 consecutive 503s.
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal((await processA.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, 'http_503');
+  }
+  assert.equal(fetchCallsA, 3);
+  assert.equal((await processA.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, Reasons.BreakerOpen);
+
+  // 2. Open window expires -> Process A starts a half-open probe and holds it in flight.
+  clock.advance(DEFAULT_BREAKER_OPEN_DURATION_MS);
+  const probeA1Promise = processA.evaluateOtpSend({ ip: TEST_IP });
+  await probeA1Entered;
+  assert.equal(fetchCallsA, 4);
+
+  // 3. Process B receives 429 Retry-After: 30 and re-opens the shared breaker while Process A's probe is in flight.
+  assert.equal((await processB.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, Reasons.RateLimited);
+  assert.equal(fetchCallsB, 1);
+
+  // 4. Process A's stale probe now returns 200: must detect the peer-opened shared breaker, mirror it locally,
+  //    skip clearFailures, and NOT log recovery.
+  releaseProbeA1(new Response(ALLOW_BODY, { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  assert.equal((await probeA1Promise).failOpen, false);
+  assert.equal(clearFailuresCalls, 0, 'stale probe must not clear peer-opened shared breaker failures');
+  assert.equal(logsA.count('info', 'circuit breaker closed'), 0);
+
+  // 5. Process A stays open for the entire 30s Retry-After window.
+  clock.advance(29_999);
+  assert.equal((await processA.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, Reasons.BreakerOpen);
+  assert.equal(fetchCallsA, 4);
+
+  // 6. After 30s Retry-After elapses, Process A enters half-open and sends ONLY 1 probe (not threshold=3 calls).
+  clock.advance(1);
+  const probeA2Promise = processA.evaluateOtpSend({ ip: TEST_IP });
+  await probeA2Entered;
+  assert.equal(fetchCallsA, 5);
+  assert.equal(
+    (await processA.evaluateOtpSend({ ip: TEST_IP })).failOpenReason,
+    Reasons.BreakerOpen,
+    'Process A must send only 1 half-open probe after peer Retry-After expires',
+  );
+  assert.equal(fetchCallsA, 5);
+
+  // 7. Failing that single probe immediately re-opens the breaker.
+  releaseProbeA2(new Response('', { status: 503 }));
+  assert.equal((await probeA2Promise).failOpenReason, 'http_503');
+  assert.equal((await processA.evaluateOtpSend({ ip: TEST_IP })).failOpenReason, Reasons.BreakerOpen);
+  assert.equal(fetchCallsA, 5);
+
+  // 8. After the new open window expires, a healthy probe closes the shared breaker cleanly.
+  statusA = 200;
+  clock.advance(DEFAULT_BREAKER_OPEN_DURATION_MS);
+  const recovered = await processA.evaluateOtpSend({ ip: TEST_IP });
+  assert.equal(recovered.failOpen, false);
+  assert.equal(fetchCallsA, 6);
+  assert.equal(clearFailuresCalls, 1);
+  assert.equal(logsA.count('info', 'circuit breaker closed'), 1);
 });
