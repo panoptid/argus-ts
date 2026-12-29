@@ -165,3 +165,20 @@ test('all GitHub Actions workflows pin every uses: reference to a 40-char commit
     }
   }
 });
+
+test('SECURITY.md lists the current package.json major version as supported', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
+    version: string;
+  };
+  const majorMatch = /^([0-9]+)\./.exec(pkg.version);
+  assert.ok(majorMatch, `invalid semver in package.json: ${pkg.version}`);
+  const major = majorMatch[1]!;
+
+  const securityMd = fs.readFileSync(path.join(REPO_ROOT, 'SECURITY.md'), 'utf8');
+  const supportedRowPattern = new RegExp(`^\\|\\s*${major}\\.x\\s*\\|\\s*yes\\s*\\|$`, 'im');
+  assert.match(
+    securityMd,
+    supportedRowPattern,
+    `SECURITY.md must list ${major}.x as supported ("| ${major}.x | yes |") for package.json version ${pkg.version}`,
+  );
+});

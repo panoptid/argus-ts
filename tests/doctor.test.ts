@@ -314,3 +314,50 @@ test('recommendTimeouts, assessClockSkew, and percentile match cross-SDK parity'
   assert.equal(percentile(values, 100), 20);
   assert.equal(percentile([], 95), 0);
 });
+
+test('argus-doctor records probe HTTP status codes and emits network: warn when no probe returns 2xx/401', async () => {
+  for (const statusCode of [503, 404, 302, 429]) {
+    const server = new StubServer((_req, res) => {
+      const headers: Record<string, string> = {
+        Date: new Date().toUTCString(),
+        ...(statusCode === 302 ? { Location: 'https://api.panoptid.online/v1/netintel/8.8.8.8' } : {}),
+      };
+      res.writeHead(statusCode, headers);
+      res.end();
+    });
+    const url = await server.start();
+    try {
+      const res = await execCli(
+        ['--base-url', url, '--samples', '3', '--json'],
+        { ARGUS_API_KEY: TEST_API_KEY },
+      );
+      const report = JSON.parse(res.stdout) as DoctorJsonReport;
+      const byId = new Map(report.checks.map((c) => [c.id, c]));
+      const netCheck = byId.get('network');
+      assert.equal(netCheck?.status, 'warn', `HTTP ${statusCode} probes must emit network: warn`);
+      assert.ok(
+        netCheck?.message.includes('2xx/401') && netCheck.message.includes(`HTTP ${statusCode}`),
+        `expected network warning to report HTTP ${statusCode}, got: ${netCheck?.message}`,
+      );
+    } finally {
+      await server.close();
+    }
+  }
+
+  // HTTP 401 without an API key is an expected probe response: network stays ok.
+  const authChallengeServer = new StubServer((_req, res) => {
+    res.writeHead(401, { Date: new Date().toUTCString() });
+    res.end();
+  });
+  const authChallengeUrl = await authChallengeServer.start();
+  try {
+    const res = await execCli(['--base-url', authChallengeUrl, '--samples', '3', '--json']);
+    assert.equal(res.code, 0, res.stdout);
+    const report = JSON.parse(res.stdout) as DoctorJsonReport;
+    const byId = new Map(report.checks.map((c) => [c.id, c]));
+    assert.equal(byId.get('network')?.status, 'ok');
+    assert.equal(byId.get('api-key')?.status, 'info');
+  } finally {
+    await authChallengeServer.close();
+  }
+});

@@ -413,14 +413,17 @@ Second-argument `ArgusClientOptions`:
 
 Node.js and Bun `fetch` enforce a single total request deadline per call (`evalTimeoutMs`,
 `eventsTimeoutMs`, and `netIntelTimeoutMs`). `connectTimeoutMs` is kept as a reserved
-cross-SDK compatibility option.
+cross-SDK compatibility option. `eventsTimeoutMs` follows `argus-doctor`'s
+`max(1000, 2 * evalTimeoutMs)` floor so asynchronous outcome reports do not time out under
+brief bursts.
 
 | Round trip to Argus | `evalTimeoutMs` | `eventsTimeoutMs` |
 |---|---|---|
-| under 10 ms | `150` | `300` |
+| under 10 ms | `150` | `1000` |
 | 10 to 70 ms (defaults) | `500` | `1000` |
 | 70 to 150 ms | `600` | `1200` |
-| 150 to 210 ms | `600` | `1200` |
+| 150 to 210 ms (pooled / keep-alive) | `600` | `1200` |
+| 150 to 210 ms (cold connections) | `1000` | `2000` |
 
 Do not guess: run [`argus-doctor`](#argus-doctor) on the production host.
 
@@ -438,7 +441,7 @@ is a stable metric label, and `decision.error` is an `ArgusError`.
 | `invalid_response` | Non-contract response or >1 MiB body | `warn` | counts as a failure |
 | `rate_limited` | HTTP 429 | `warn` | opens for `Retry-After` (`1s..breakerMaxRetryAfterMs`) |
 | `http_401`, `http_403`, `http_404` | Wrong API key or `baseUrl` | **`error`**, every time | opens after `breakerMisconfigurationThreshold` in a row |
-| `http_422` and other 4xx | Request rejected (e.g. clock skew) | `error` | no effect |
+| `http_422` and other 4xx | Request rejected (e.g. clock skew) | `error` | resets failure streak and closes a half-open probe (endpoint is reachable; ignored while open) |
 | `breaker_open` | Skipped while breaker is open | `warn`, once per period | |
 | `canceled` | Caller `AbortSignal` ended first | `debug` or `warn` | no effect |
 | `invalid_ip`, `invalid_event_type` | Nothing was sent | `warn` | no effect |

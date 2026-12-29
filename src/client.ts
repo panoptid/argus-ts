@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import {
   BREAKER_STORE_TIMEOUT_MS,
   MemoryBreakerStore,
@@ -1776,9 +1777,10 @@ export class ArgusClient {
     call: HttpCall<T>,
     callerSignal?: AbortSignal,
   ): Promise<{ ok: true; value: T } | { ok: false; error: ArgusError }> {
-    const startedMs = Date.now();
+    const startedMs = performance.now();
+    const deadlineMs = startedMs + call.timeoutMs;
     const storeWaitMs = Math.min(BREAKER_STORE_TIMEOUT_MS, Math.max(1, Math.floor(call.timeoutMs / 4)));
-    const permit = await this.#breakers[route].admit(storeWaitMs, callerSignal);
+    const permit = await this.#breakers[route].admit(storeWaitMs, callerSignal, deadlineMs);
     if (!permit) {
       return {
         ok: false,
@@ -1795,8 +1797,7 @@ export class ArgusClient {
       const headers: Record<string, string> = { ...(call.headers ?? {}) };
       this.#authorize(headers);
 
-      const elapsedMs = Date.now() - startedMs;
-      const remainingMs = Math.max(0, call.timeoutMs - elapsedMs);
+      const remainingMs = Math.max(0, Math.floor(deadlineMs - performance.now()));
 
       const result = await this.#exchange(
         {

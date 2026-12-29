@@ -97,6 +97,7 @@ export interface ProbeSample {
   readonly startedEpochMs: number;
   readonly connectMs: number;
   readonly totalMs: number;
+  readonly statusCode: number;
   readonly protocol: string;
   readonly serverTimeMs: number | undefined;
 }
@@ -344,6 +345,7 @@ function probeOnce(
               startedEpochMs,
               connectMs: Math.min(connectMs || totalMs, totalMs),
               totalMs,
+              statusCode: res.statusCode ?? 0,
               protocol,
               serverTimeMs: Number.isNaN(parsedDate) ? undefined : parsedDate,
             });
@@ -515,11 +517,25 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
         message: `No usable answer from ${redactUrl(normalizedBaseUrl)}: ${safeErr(lastErr)}`,
       });
     } else {
+      const allSamples = [...coldResult.samples, ...warmSamples];
+      const hasExpectedStatus = allSamples.some(
+        (s) => (s.statusCode >= 200 && s.statusCode < 300) || s.statusCode === 401,
+      );
+      const lastStatus = allSamples[allSamples.length - 1]!.statusCode;
+
       if (answered < sent) {
         checks.push({
           id: 'network',
           status: 'warn',
-          message: `${answered} of ${sent} requests were answered; last error: ${safeErr(lastErr)}`,
+          message: hasExpectedStatus
+            ? `${answered} of ${sent} requests were answered; last error: ${safeErr(lastErr)}`
+            : `${answered} of ${sent} requests were answered, but none returned 2xx/401 (last HTTP ${lastStatus}); last error: ${safeErr(lastErr)}`,
+        });
+      } else if (!hasExpectedStatus) {
+        checks.push({
+          id: 'network',
+          status: 'warn',
+          message: `${answered} of ${sent} requests were answered over ${warmSamples[0]!.protocol}, but none returned 2xx/401 (last HTTP ${lastStatus}).`,
         });
       } else {
         checks.push({
